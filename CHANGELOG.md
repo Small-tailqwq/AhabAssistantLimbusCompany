@@ -2,6 +2,7 @@
 
 ## [Unreleased] — Canary
 
+- .NET 桌面与 CLI 新增实验性 macOS 入口：通过 ADB 连接安卓模拟器，支持截图、领取邮件和 CLI 离线回放。Windows 继续使用原生窗口和桌面分身。
 - 改进：默认 OCR 识别升级为 PP-OCRv6 small，改善镜牢计数和事件文字识别，继续使用 PP-OCRv4 文本检测。
 
 ## [1.5.0-canary.24] — 2026-09-27
