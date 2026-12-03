@@ -34,8 +34,8 @@ internal static class ScreenshotCommands
         var timer = Stopwatch.StartNew();
         var cancelled = false;
         // 模型和模板来源用于复现失败，不把当前识别输出自动写回期望。
-        var files = new[] { Path.Combine(models, "ch_PP-OCRv4_det_infer.onnx"), Path.Combine(models, "ch_PP-OCRv4_rec_infer.onnx"),
-            Path.Combine(models, "ppocr_keys_v1.txt"), Path.Combine(root, "assets", "model", "best.onnx") };
+        var paths = PageTextReader.ResolveModelPaths(models);
+        var files = new[] { paths.Detector, paths.Recognizer, paths.Dictionary, Path.Combine(root, "assets", "model", "best.onnx") };
         var fingerprints = files.Concat([typeof(ScreenshotRegression).Assembly.Location,
             typeof(MirrorScenarioReplay).Assembly.Location, typeof(AALC.Core.Features.Mirror.MirrorOptions).Assembly.Location])
             .Where(File.Exists).ToDictionary(path => path, Hash);

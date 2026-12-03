@@ -85,9 +85,9 @@ try
         }
         case "recognize":
         {
-            if (args.Length != 4) throw new ArgumentException("recognize <文字裁剪> <PP-OCRv4 rec 模型> <字典>");
+            if (args.Length is < 3 or > 4) throw new ArgumentException("recognize <文字裁剪> <识别模型.onnx> [字典]");
             using var crop = Cv2.ImRead(args[1]);
-            using var recognizer = new TextRecognizer(args[2], args[3]);
+            using var recognizer = new TextRecognizer(args[2], args.Length == 4 ? args[3] : null);
             Console.WriteLine(JsonSerializer.Serialize(recognizer.Recognize(crop), json));
             return 0;
         }

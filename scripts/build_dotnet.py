@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT = ROOT / "src" / "AALC.Desktop" / "AALC.Desktop.csproj"
 OCR_SOURCE = ROOT / "assets" / "models" / "ocr"
-OCR_FILES = ["ch_PP-OCRv4_det_infer.onnx", "ch_PP-OCRv4_rec_infer.onnx", "ppocr_keys_v1.txt"]
+OCR_FILES = ["ch_PP-OCRv4_det_infer.onnx", "PP-OCRv6_rec_small.onnx", "LICENSE-PP-OCR.txt"]
 RUNTIME_DIRECTORY = "app"
 VC_RUNTIME_FILES = ["msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
 

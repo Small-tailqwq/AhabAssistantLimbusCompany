@@ -176,7 +176,7 @@
           <Button Grid.Column="3" Content="搜索" Command="{Binding SearchGameDirectoryCommand}"/>
          </Grid>
          <Grid Classes="option" ColumnDefinitions="160,*"><TextBlock Text="资源仓库"/><TextBox Grid.Column="1" Text="{Binding RepositoryRoot}" AutomationProperties.Name="资源仓库"/></Grid>
-         <Grid Classes="option" ColumnDefinitions="160,*"><TextBlock Text="OCR 模型目录"/><TextBox Grid.Column="1" Text="{Binding OcrModelsDirectory}" AutomationProperties.Name="OCR 模型目录" PlaceholderText="PP-OCRv4 模型所在目录"/></Grid>
+         <Grid Classes="option" ColumnDefinitions="160,*"><TextBlock Text="OCR 模型目录"/><TextBox Grid.Column="1" Text="{Binding OcrModelsDirectory}" AutomationProperties.Name="OCR 模型目录" PlaceholderText="OCR 检测和识别模型所在目录"/></Grid>
          <Grid Classes="option" ColumnDefinitions="160,*"><TextBlock Text="游戏语言"/>
           <ComboBox Grid.Column="1" ItemsSource="{Binding Languages}" SelectedItem="{Binding SelectedLanguage}" AutomationProperties.Name="游戏语言">
            <ComboBox.ItemTemplate><DataTemplate x:DataType="local:ChoiceItem"><TextBlock Text="{Binding Name}"/></DataTemplate></ComboBox.ItemTemplate>
