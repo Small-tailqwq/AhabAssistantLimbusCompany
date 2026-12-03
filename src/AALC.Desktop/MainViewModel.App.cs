@@ -128,7 +128,7 @@ public partial class MainViewModel
             new("OpenCvSharp", Package("OpenCvSharp4"), "Apache-2.0"),
 #if WINDOWS
             new("ONNX Runtime", Package("Microsoft.ML.OnnxRuntime"), "MIT"),
-            new("PaddleOCR 模型", "PP-OCRv4", "Apache-2.0"),
+            new("PaddleOCR 模型", "PP-OCRv4 / PP-OCRv6 small", "Apache-2.0"),
             new("零协汉化（可选安装）", "—", "CC BY-NC-SA 4.0"),
 #endif
         ];
