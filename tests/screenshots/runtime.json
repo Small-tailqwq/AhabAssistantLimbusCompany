@@ -1,6 +1,106 @@
 {
   "cases": [
     {
+      "id": "mirror-entry-new-ui",
+      "description": "新版本主页镜牢入口；来源20261203-222541-247/frame-000347.png",
+      "image": "runtime/images/mirror-entry-new.png",
+      "sha256": "5391f33ddbb80a3bb21428430b42c78c253be76d43637b80c6ee2f1907c372fd",
+      "width": 1280,
+      "height": 720,
+      "templates": [
+        {
+          "query": {
+            "asset": "home/mirror_dungeons_assets.png",
+            "threshold": 0.65
+          },
+          "count": 1,
+          "within": {
+            "x": 30,
+            "y": 205,
+            "width": 320,
+            "height": 85
+          }
+        }
+      ]
+    },
+    {
+      "id": "mirror-dungeon-selection",
+      "description": "新版本驾驶席地图及镜牢节点；来源20261203-231808-074/frame-000346.png",
+      "image": "runtime/images/mirror-dungeon-selection.png",
+      "sha256": "ea2e481c33b5772087e516b0062c7e608db4539c4c61cf57197bcb069c8538b3",
+      "width": 1280,
+      "height": 720,
+      "templates": [
+        {
+          "query": {
+            "asset": "mirror/road_to_mir/dungeon_map_assets.png"
+          },
+          "count": 1,
+          "within": { "x": 865, "y": 155, "width": 170, "height": 80 }
+        },
+        {
+          "query": {
+            "asset": "mirror/road_to_mir/select_dungeon_assets.png",
+            "threshold": 0.65
+          },
+          "count": 1,
+          "within": { "x": 800, "y": 290, "width": 80, "height": 65 }
+        }
+      ]
+    },
+    {
+      "id": "mirror-entry-negative",
+      "description": "战斗页不应误识别主页镜牢入口",
+      "image": "runtime/images/mirror-entry-negative.png",
+      "sha256": "df9b17d8ba60a5b671d92ac08646faa058dc92c94202d55b0e27b0e80707177f",
+      "width": 1280,
+      "height": 720,
+      "templates": [
+        {
+          "query": {
+            "asset": "home/mirror_dungeons_assets.png",
+            "threshold": 0.65
+          },
+          "count": 0
+        },
+        {
+          "query": {
+            "asset": "mirror/road_to_mir/dungeon_map_assets.png"
+          },
+          "count": 0
+        },
+        {
+          "query": {
+            "asset": "mirror/road_to_mir/select_dungeon_assets.png",
+            "threshold": 0.65
+          },
+          "count": 0
+        }
+      ]
+    },
+    {
+      "id": "luxcavation-entry-new-ui",
+      "description": "新版本驾驶页采光入口；来源20261203-220427-381/frame-000173.png",
+      "image": "runtime/images/luxcavation-entry-new.png",
+      "sha256": "0ba427f2c259330845bed6f53d51b623a0b9a8a249d3088f8385989143486cc9",
+      "width": 1280,
+      "height": 720,
+      "templates": [
+        {
+          "query": {
+            "asset": "home/luxcavation_assets.png"
+          },
+          "count": 1,
+          "within": {
+            "x": 300,
+            "y": 15,
+            "width": 280,
+            "height": 125
+          }
+        }
+      ]
+    },
+    {
       "text": [
         {
           "region": {

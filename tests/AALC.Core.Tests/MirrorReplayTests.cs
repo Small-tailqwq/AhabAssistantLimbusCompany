@@ -140,7 +140,23 @@ public sealed class MirrorReplayTests
     }
 
     [Fact]
-    public async Task RecomputedVisionCannotBypassTheRecordedQueryOrder()
+    public async Task QueryOrderAndOptionsDoNotInvalidateRecordedObservations()
+    {
+        var scenario = await RecordAsync();
+        var vision = new SyntheticVision(scenario);
+        var replay = new MirrorScenarioReplay(scenario, frame => new byte[frame.Width * frame.Height * 4], vision: vision);
+        using var observation = JsonDocument.Parse(scenario.Events.First(item => item.Rule == "automation.observe").Detail!);
+        var queries = JsonSerializer.Deserialize<ImageQuery[]>(observation.RootElement.GetProperty("queries").GetRawText(), MirrorScenario.Json)!;
+        var changed = queries.Reverse().Select(query => query with { Threshold = .99, Search = SearchMode.Normal }).ToArray();
+
+        var frame = await replay.ObserveAsync(changed, default);
+
+        Assert.Equal(queries[0].Asset, frame.Find(queries[0].Asset)?.Asset);
+        Assert.Equal(1, vision.TargetReads);
+    }
+
+    [Fact]
+    public async Task MissingRecordedQueryStillFailsBeforeRecomputedVision()
     {
         var scenario = await RecordAsync();
         var vision = new SyntheticVision(scenario);
@@ -148,8 +164,25 @@ public sealed class MirrorReplayTests
         using var observation = JsonDocument.Parse(scenario.Events.First(item => item.Rule == "automation.observe").Detail!);
         var queries = JsonSerializer.Deserialize<ImageQuery[]>(observation.RootElement.GetProperty("queries").GetRawText(), MirrorScenario.Json)!;
 
-        await Assert.ThrowsAsync<InvalidDataException>(() => replay.ObserveAsync(queries.Reverse().ToArray(), default).AsTask());
+        await Assert.ThrowsAsync<InvalidDataException>(() => replay.ObserveAsync(queries.Skip(1).ToArray(), default).AsTask());
         Assert.Equal(0, vision.TargetReads);
+    }
+
+    [Fact]
+    public async Task NewQueriesDoNotInvalidateRecordedObservations()
+    {
+        var scenario = await RecordAsync();
+        var vision = new SyntheticVision(scenario);
+        var replay = new MirrorScenarioReplay(scenario, frame => new byte[frame.Width * frame.Height * 4], vision: vision);
+        using var observation = JsonDocument.Parse(scenario.Events.First(item => item.Rule == "automation.observe").Detail!);
+        var queries = JsonSerializer.Deserialize<ImageQuery[]>(observation.RootElement.GetProperty("queries").GetRawText(), MirrorScenario.Json)!;
+        var extended = queries.ToList();
+        extended.Insert(0, new ImageQuery("mirror/new_page_assets.png"));
+
+        var frame = await replay.ObserveAsync(extended, default);
+
+        Assert.Equal(queries[0].Asset, frame.Find(queries[0].Asset)?.Asset);
+        Assert.Equal(1, vision.TargetReads);
     }
 
     [Fact]

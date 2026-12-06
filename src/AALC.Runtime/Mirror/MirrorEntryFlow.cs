@@ -9,6 +9,8 @@ public static class MirrorEntryFlow
     private const string Entry = "mirror/road_to_mir/";
     private const string Stars = Entry + "dreaming_star/";
     private const string SelectAllStars = Entry + "select_all_stars_assets.png";
+    private const string DungeonMap = Entry + "dungeon_map_assets.png";
+    private const string SelectDungeon = Entry + "select_dungeon_assets.png";
     private const string Forfeit = "mirror/claim_reward/claim_forfeit_assets.png";
     private static readonly string[] AllStarLevels = [Stars + "level_one_bonus_assets.png", Stars + "level_two_bonus_assets.png"];
     private static readonly string[] Inside = [MirrorThemeFlow.Map, "mirror/theme_pack/feature_theme_pack_assets.png",
@@ -23,6 +25,7 @@ public static class MirrorEntryFlow
         new("mirror/shop/leave_assets.png"), new("mirror/shop/power_up_assets.png"), new("mirror/shop/power_up_confirm_assets.png"),
         new("mirror/shop/heal_sinner/heal_sinner_return_assets.png"), new("mirror/shop/heal_sinner/heal_all_sinner_assets.png"),
         new("home/mirror_dungeons_assets.png", .65),
+        new(DungeonMap), new(SelectDungeon, .65),
         new(Entry + "resume_assets.png"), new(Entry + "enter_mirror_assets.png", .78), new(Entry + "enter_assets.png"),
         new(Entry + "infinity_mirror_enter_assets.png"), new(Entry + "infinity_mirror_locked.png"), new(Entry + "select_team_stars_assets.png"),
         new(Entry + "select_team_confirm_assets.png"), new(Entry + "level_confirm_assets.png"), new(Entry + "enter_mirror_confirm.png"),
@@ -146,6 +149,10 @@ public static class MirrorEntryFlow
                 }
                 await s.ClickAsync(frame, enter.Center, "mirror.entry.enter", ct);
                 nextEnterClick = s.Elapsed + TimeSpan.FromSeconds(2);
+            }
+            else if (frame.Find(DungeonMap) is not null && frame.Find(SelectDungeon) is { } dungeon)
+            {
+                await s.ClickAsync(frame, dungeon.Center, "mirror.entry.select-dungeon", ct);
             }
             else if (!await ClickFirstAsync(s, frame, [Entry + "enter_mirror_assets.png",
                 "home/mirror_dungeons_assets.png", "home/drive_assets.png", "home/window_assets.png"], "mirror.entry.navigate", ct))

@@ -28,6 +28,20 @@ public sealed class MirrorOrchestrationTests
         Assert.Equal(0, session.Restarts);
     }
 
+    [Fact]
+    public async Task EntrySelectsDungeonFromNewDriveMapBeforeOpeningDifficultyPanel()
+    {
+        const string dungeonMap = "mirror/road_to_mir/dungeon_map_assets.png";
+        const string dungeon = "mirror/road_to_mir/select_dungeon_assets.png";
+        var session = new Session([
+            Stage("mirror.entry.select-dungeon", dungeonMap, dungeon),
+            Stage("mirror.entry.enter", Enter, "mirror/road_to_mir/infinity_mirror_locked.png"),
+            Stage(null, Map)]);
+
+        Assert.True(await MirrorEntryFlow.RunAsync(session, new(), default));
+        Assert.Equal(["mirror.entry.select-dungeon", "mirror.entry.enter"], session.Inputs.Select(input => input.Rule));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

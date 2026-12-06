@@ -2,7 +2,7 @@
 
 桌面“镜牢”页与 CLI 使用同一个 [MirrorRunner](../src/AALC.Runtime/Mirror/MirrorRunner.cs)。配置由 [MirrorOptions](../src/AALC.Core/Features/Mirror/MirrorOptions.cs) 表达，独立保存到 .NET profile；Python 的配置文件不参与运行。[JSON 示例](../scenarios/mirror-options.example.json) 运行前应按实际编队修改编号、体系和罪人顺序。
 
-游戏已打开并停在标题页时，镜牢入口复用日常导航进入主界面；镜牢内部页面从当前进度接手。
+游戏已打开并停在标题页时，镜牢入口复用日常导航进入主界面；镜牢内部页面从当前进度接手。新版驾驶席先显示镜牢地图，入口通过地图标题和节点锚点选择地狱后进入常规难度页。
 
 镜牢入口连续点击“进入”至少间隔两秒；确认入口后，等待页面推进，避免在进入动画中反复点击背景。确认框长期未消失时按三秒间隔重试，入口按钮在确认后等待十五秒再允许重试。
 

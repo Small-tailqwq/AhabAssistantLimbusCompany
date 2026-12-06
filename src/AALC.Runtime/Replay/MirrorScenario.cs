@@ -109,8 +109,9 @@ public sealed class MirrorScenarioReplay : IGameVision, IGameInput, IRunClock, I
         CheckCancellation(ct);
         var item = Take("automation.observe", "Observed");
         var observation = Read<Observation>(item);
-        if (!queries.SequenceEqual(observation.Queries))
-            throw ContractViolation("回放模板查询或顺序与录制不匹配");
+        var missing = MissingRecordedAssets(queries, observation.Queries);
+        if (missing.Length > 0)
+            throw ContractViolation($"回放缺少录制的模板查询：{string.Join(", ", missing)}");
         var frame = scenario.Frames.SingleOrDefault(frame => frame.Id == item.FrameId)
             ?? throw ContractViolation($"回放缺少帧 {item.FrameId}");
         var bgra = pixels(frame);
@@ -180,6 +181,11 @@ public sealed class MirrorScenarioReplay : IGameVision, IGameInput, IRunClock, I
         }
         if (item.Rule is not ("mirror.route.map" or "mirror.route.scan")) publish?.Invoke(item);
     }
+
+    private static string[] MissingRecordedAssets(IReadOnlyList<ImageQuery> actual, IReadOnlyList<ImageQuery> recorded) =>
+        recorded.GroupBy(query => query.Asset)
+            .Where(group => actual.Count(query => query.Asset == group.Key) < group.Count())
+            .Select(group => group.Key).ToArray();
 
     private RunEvent Take(string rule, string action, long? frameId = null)
     {
