@@ -203,7 +203,7 @@ public static partial class MirrorShopFlow
                     {
                         await s.ClickAsync(frame, confirm.Center, "mirror.shop.leave-confirm", ct);
                         nextConfirmClick = s.Elapsed + TimeSpan.FromSeconds(3);
-                        nextLeaveClick = nextConfirmClick;
+                        nextLeaveClick = s.Elapsed + TimeSpan.FromMilliseconds(400);
                     }
                 }
                 else if (frame.Find(Map) is not null) { s.Report("mirror.shop.finished", "商店操作结束，已返回地图"); return true; }
