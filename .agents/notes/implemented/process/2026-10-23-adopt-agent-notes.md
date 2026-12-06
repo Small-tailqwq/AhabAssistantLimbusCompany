@@ -12,11 +12,11 @@ AAALC 由多个代理维护，项目规则、专项流程与历史设计承担�
 
 [配置](../../agent-notes.config.json)使用中文主语言 `zh`，无副本语言；格式启用日是 `2026-10-23`。保留 feature、bug-fix、simplification、architecture、process、testing 六类，生命周期由路径和状态行共同表达。
 
-[根 AGENTS](../../../../AGENTS.md)负责触发入口，[agent-notes skill](../../../skills/agent-notes/SKILL.md)负责写作与生命周期操作。根 `CLAUDE.md` 引用根规则，skills 由 `.agents/skills/` 统一维护并按任务直接读取。Agent Notes 允许记录真实的落选方案，其他仓库文字仍描述当前状态。
+[根 AGENTS](../../../../AGENTS.md)保留最小安全与验证约束，笔记生命周期由 [Python 门禁](../../../../scripts/agent_notes.py)检查。根 `CLAUDE.md` 引用根规则。Agent Notes 允许记录真实的落选方案，其他仓库文字仍描述当前状态。
 
 [Agent Guidance CI](../../../../.github/workflows/agent-guidance.yml)执行笔记检查，完整获取 Git 历史，以 PR base 或 push 前提交检查封存记录。notes 内的 `.gitattributes` 固定 LF；通用指引检查跳过封存笔记，归档完整性由专门门禁检查。
 
-`docs/` 的内容范围由 [文档规则](../../../../docs/AGENTS.md) 规定，提案和长期理由集中在 `.agents/notes/`。`forbiddenRoots` 包含 `docs/superpowers`。Python 更新协议与镜牢队列笔记保存在 `archived/architecture/`。
+`docs/` 描述当前使用、构建、架构、接口与验证行为，提案和长期理由集中在 `.agents/notes/`。`forbiddenRoots` 包含 `docs/superpowers`。Python 更新协议与镜牢队列笔记保存在 `archived/architecture/`。
 
 `proseLint` 使用模板默认值 `false`。笔记作者运行 `python scripts/agent_notes.py lint <笔记路径>`，逐条判定候选；格式与封存检查使用 `check`，文风候选不改变退出码。
 

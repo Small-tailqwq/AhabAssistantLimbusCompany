@@ -56,7 +56,7 @@ docs/                      当前版本文档
 artifacts/                 本地构建产物（忽略）
 ```
 
-详细职责见 [目录说明](docs/repository-layout.md)。Agent 规则以 [AGENTS.md](AGENTS.md) 为准，`CLAUDE.md` 转发到同一入口，技能统一存放在 `.agents/skills/`。
+详细职责见 [目录说明](docs/repository-layout.md)。Agent 规则以 [AGENTS.md](AGENTS.md) 为准，`CLAUDE.md` 转发到同一入口；验证探针与模型位于 `.agents/skills/verify-*/`。
 
 ## 打包与版本
 

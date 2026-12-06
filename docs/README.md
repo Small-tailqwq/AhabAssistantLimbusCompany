@@ -19,4 +19,4 @@
 | Agent 规则与决策 | [AGENTS.md](../AGENTS.md)、[Agent Notes](../.agents/notes/README.md) |
 | 许可和版本 | [来源与致谢](credits.md)、[更新日志](../CHANGELOG.md) |
 
-文档维护遵循 [文档规则](AGENTS.md)。实质提案与长期决策按 [Agent Notes 契约](../.agents/notes/README.md) 保存；Python 旧版资料位于 `ahab` 分支。
+文档描述当前行为，链接由 `python scripts/check_agent_guidance.py` 检查。实质提案与长期决策按 [Agent Notes 契约](../.agents/notes/README.md) 保存；Python 旧版资料位于 `ahab` 分支。

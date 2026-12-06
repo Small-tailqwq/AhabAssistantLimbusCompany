@@ -10,11 +10,11 @@ Agent Note 保存代码、测试和现有文档未能解释、但会影响后续
 路径为 `{lifecycle}/{class}/yyyy-mm-dd-topic-title.md`。日期取主题首次提出的日期；迁移时核对 Git 历史，不因状态变化而改日期。
 
 - `proposed/`：实质性提案，尚未完成实现。
-- `implemented/`：已实施的决策；路径、名称、默认值等事实随代码更新，决策改变用新笔记取代。详见 [implemented/AGENTS.md](implemented/AGENTS.md)。
+- `implemented/`：已实施的决策；路径、名称、默认值等事实随代码更新，决策改变用新笔记取代。
 - `rejected/`：已否决且仍能帮助避免重复错误的提案。
 - `archived/{class}/`：已实施决策的冻结历史；详见 [archived/AGENTS.md](archived/AGENTS.md)。
 
-正式使用与实现文档遵循 [docs/AGENTS.md](../../docs/AGENTS.md)；提案和决策集中在本目录，`forbiddenRoots` 禁止恢复 `docs/superpowers/`。
+正式使用与实现文档描述当前行为，链接由 `scripts/check_agent_guidance.py` 检查；提案和决策集中在本目录，`forbiddenRoots` 禁止恢复 `docs/superpowers/`。
 
 目录即清单，不建立中央 `INDEX.md`。笔记之间及对源码的引用使用相对 Markdown 链接；移动时修复入链。
 
@@ -37,7 +37,7 @@ Agent Note 保存代码、测试和现有文档未能解释、但会影响后续
 
 只有代码、测试、注释及当前文档未能承载、且后续贡献者可能重新推导或误改的长期理由才写笔记。机械编辑、局部 UI 调整、原因与修复直接可见的小缺陷、没有策略选择的依赖升级无需笔记。
 
-同一决策只有一个活跃归属。已有笔记承载该决定时更新事实；改变决定时创建新笔记并双向链接。每条新笔记都在同次变更中搜索并判断同主题记录的取代关系，使用 [agent-notes skill](../skills/agent-notes/SKILL.md)。
+同一决策只有一个活跃归属。已有笔记承载该决定时更新事实；改变决定时创建新笔记并双向链接。每条新笔记都在同次变更中搜索并判断同主题记录的取代关系，并用 `python scripts/agent_notes.py check` 检查。
 
 完全被取代的 implemented 笔记可合并进当前归属后删除，但目标必须保留所有独有理由、真实替代方案、后果、必要验证和已知覆盖缺口，并修复全部入链。部分取代时两者继续活跃并保持剩余事实准确。
 
@@ -100,7 +100,7 @@ proposed 转 implemented 时改写提案为当前决策，将验收标准和风�
 
 ## 检查与模板反馈
 
-本地运行 `python scripts/agent_notes.py check`；写笔记正文后运行 `python scripts/agent_notes.py lint <笔记路径>`，按 [文风检查](../skills/agent-notes/references/prose.md) 判定每条命中。`lint` 只列候选，退出码恒为 0；`proseLint` 保持模板默认值 `false`，CI 的 `check` 不附带文风候选。CI 由现有 Agent Guidance 工作流执行，`AGENT_NOTES_BASE_REF` 使用 PR base SHA 或 push 前的提交。归档前运行 `seal`，然后运行 `check`。
+本地运行 `python scripts/agent_notes.py check`；写笔记正文后运行 `python scripts/agent_notes.py lint <笔记路径>` 并逐条判定候选。`lint` 只列候选，退出码恒为 0；`proseLint` 保持模板默认值 `false`，CI 的 `check` 不附带文风候选。CI 由现有 Agent Guidance 工作流执行，`AGENT_NOTES_BASE_REF` 使用 PR base SHA 或 push 前的提交。归档前运行 `seal`，然后运行 `check`。
 
 
 更新模板时比较采纳笔记固定的提交，合并规则与配置本地化，Python 门禁按来源文件更新。遇到模板缺陷时，记录来源提交、最小复现、预期与实际结果以及项目适配方式；向模板仓库反馈前查重。反馈不携带本地路径、配置、日志或未发布业务内容；发布反馈仍以当前任务授权为准。

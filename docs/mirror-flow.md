@@ -84,6 +84,6 @@ flowchart TD
 
 确定性测试覆盖入口 ON/OFF、720p/1440p 编队坐标、战斗交接、奖励等待、主题权重、商店交易和队列结算。图谱与回放的验证入口见 [地图与回放](mirror-route.md#已有证据与范围)。
 
-结算恢复的生产探针仍复现三项问题：领取回执后重启可能多开一轮，回执输入被拒绝后无法接续，领取后取消可能丢失队伍轮换。反例与探针入口见[结算恢复验证](../.agents/skills/verify-mirror-settlement/SKILL.md)。普通镜牢保留奖励模式已完成实机通关验证。
+结算恢复的生产探针仍复现三项问题：领取回执后重启可能多开一轮，回执输入被拒绝后无法接续，领取后取消可能丢失队伍轮换。反例与探针入口见[结算恢复验证](../.agents/skills/verify-mirror-settlement/scripts/Probe.csproj)。普通镜牢保留奖励模式已完成实机通关验证。
 
 录制含 `options.json`、`events.jsonl`、`frame-*.png`、`result.json`。桌面运行只保留每次最后 300 帧，运行开始时若 `recordings` 总量超过 5 GB 就删除最旧的运行；CLI 运行保留全部帧，`mirror-replay` 需要使用 CLI 录制。`mirror.route.map` 保存同帧图谱；`automation.observe`/`automation.ocr` 保存模板查询和 OCR 请求；输入事件记录规则、帧、目标和发送结果。AI 定位时先从最后的 `mirror.*` 进度找到处理模块，再用同帧观察解释动作，最后调用 `mirror-replay --run <目录>` 核对生产流程。

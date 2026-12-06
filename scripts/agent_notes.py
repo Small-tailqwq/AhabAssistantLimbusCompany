@@ -36,7 +36,7 @@ GRANDFATHER = "<!-- agent-note-format: alternatives-not-recorded (pre-format Age
 NOTE_NAME = re.compile(r"^(\d{4}-\d{2}-\d{2})-[^/]+\.md$")
 LANG = re.compile(r"^[a-z]{2,3}(?:-[A-Za-z0-9]+)?$")
 HEADING_KEYS = ["problem", "proposal", "decision", "alternatives", "acceptance", "risks", "consequences"]
-# The recall probes of references/prose.md, in the same order; change all three copies together.
+# The prose recall probes below are kept in template order.
 # Explicit ASCII lookarounds instead of \b: Python treats CJK as word characters, JavaScript does not.
 PROSE_PROBES = [
     ("scope-disclaimer",
@@ -690,7 +690,7 @@ def lint(repo_root, notes_dir, config, targets, all_notes):
     if not hits:
         return ["agent-notes: lint found no prose candidates in %d file(s)." % len(files)]
     return ["agent-notes: lint found %d prose candidate(s) in %d file(s); these are not violations. Judge each "
-            "with the prose checks of the agent-notes skill, rewrite what fails, and report a keep or rewrite "
+            "with the notes contract, rewrite what fails, and report a keep or rewrite "
             "verdict for every hit:" % (len(hits), len(files))] + ["  " + h for h in hits]
 
 

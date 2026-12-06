@@ -97,6 +97,28 @@ def validate_skill(path: Path, seen_names: dict[str, Path], problems: list[str])
             problems.append(f"{relative}: missing linked resource {link!r}")
 
 
+def validate_markdown_links(problems: list[str]) -> None:
+    candidates = [ROOT / "AGENTS.md", ROOT / "CLAUDE.md", ROOT / "README.md",
+        ROOT / ".github" / "copilot-instructions.md"]
+    candidates += sorted((ROOT / "docs").rglob("*.md"))
+    candidates += sorted(SKILL_ROOT.rglob("*.md"))
+    notes_root = ROOT / ".agents" / "notes"
+    candidates += sorted(path for path in notes_root.rglob("*.md")
+        if "archived" not in path.relative_to(notes_root).parts)
+
+    for path in sorted(set(candidates)):
+        if not path.exists():
+            continue
+        relative = path.relative_to(ROOT)
+        for link in MARKDOWN_LINK_PATTERN.findall(read_text(path)):
+            target = link.split("#", 1)[0].strip().strip("<>")
+            if not target or "://" in target or target.startswith(("#", "mailto:")):
+                continue
+            resolved = (path.parent / target).resolve()
+            if not resolved.exists():
+                problems.append(f"{relative}: missing linked resource {link!r}")
+
+
 def validate_guidance_paths(problems: list[str]) -> None:
     agents = ROOT / "AGENTS.md"
     claude = ROOT / "CLAUDE.md"
@@ -114,9 +136,21 @@ def validate_guidance_paths(problems: list[str]) -> None:
 
 
 def validate_review_convergence(problems: list[str]) -> None:
-    upstream_skill = read_text(
-        ROOT / ".agents" / "skills" / "upstream-contribution" / "SKILL.md"
+    upstream_path = (
+        ROOT
+        / ".agents"
+        / "skills"
+        / "upstream-contribution"
+        / "SKILL.md"
     )
+    review_path = ROOT / ".agents" / "skills" / "code-review" / "SKILL.md"
+    if not upstream_path.exists() and not review_path.exists():
+        return
+    if not upstream_path.exists() or not review_path.exists():
+        problems.append("code-review and upstream-contribution skills must exist together")
+        return
+
+    upstream_skill = read_text(upstream_path)
     for fragment in (
         "references/review-convergence.md",
         "稳定的 finding ID",
@@ -147,7 +181,7 @@ def validate_review_convergence(problems: list[str]) -> None:
                 f"missing {fragment!r}"
             )
 
-    review_skill = read_text(ROOT / ".agents" / "skills" / "code-review" / "SKILL.md")
+    review_skill = read_text(review_path)
     if "references/pr-protocol.md" not in review_skill:
         problems.append(
             ".agents/skills/code-review/SKILL.md: missing 'references/pr-protocol.md'"
@@ -166,14 +200,12 @@ def validate_review_convergence(problems: list[str]) -> None:
 def main() -> int:
     problems: list[str] = []
     skill_files = sorted(SKILL_ROOT.glob("*/SKILL.md"))
-    if not skill_files:
-        problems.append(".agents/skills: no shared skills found")
-
     seen_names: dict[str, Path] = {}
     for path in skill_files:
         validate_skill(path, seen_names, problems)
 
     validate_guidance_paths(problems)
+    validate_markdown_links(problems)
     validate_review_convergence(problems)
 
     if problems:
