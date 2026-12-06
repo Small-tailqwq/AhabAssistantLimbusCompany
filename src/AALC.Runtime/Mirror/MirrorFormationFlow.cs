@@ -40,7 +40,7 @@ public static class MirrorFormationFlow
             return true;
         }
         var initialAnchor = frame.Find("teams/identify_assets.png")!;
-        var initialSlots = SinnerSlots(initialAnchor, frame.Scale);
+        var initialSlots = TeamSelection.SinnerSlots(initialAnchor, frame.Scale);
         var alreadyEmpty = frame.Find("teams/clear_selection_confirm_assets.png") is null
             && SelectedSinners(frame, initialSlots, frame.Scale) is { Count: 0 };
         if (alreadyEmpty && frame.Find("teams/clear_selection_assets.png") is not null)
@@ -49,7 +49,7 @@ public static class MirrorFormationFlow
             frame = await s.ObserveControlsAsync(Queries, ct);
             var emptyAnchor = frame.Find("teams/identify_assets.png");
             alreadyEmpty = emptyAnchor is not null && frame.Find("teams/clear_selection_confirm_assets.png") is null
-                && SelectedSinners(frame, SinnerSlots(emptyAnchor, frame.Scale), frame.Scale) is { Count: 0 };
+                && SelectedSinners(frame, TeamSelection.SinnerSlots(emptyAnchor, frame.Scale), frame.Scale) is { Count: 0 };
         }
         if (!alreadyEmpty && (frame.Find("teams/clear_selection_assets.png") is { } || frame.Find("teams/clear_selection_confirm_assets.png") is not null))
         {
@@ -128,7 +128,7 @@ public static class MirrorFormationFlow
         }
         if (frame.Find("teams/identify_assets.png") is not { } anchor) return false;
         var scale = frame.Scale;
-        var slots = SinnerSlots(anchor, scale);
+        var slots = TeamSelection.SinnerSlots(anchor, scale);
         var selected = new HashSet<int>();
         if (SelectedSinners(frame, slots, scale) is not { Count: 0 })
         {
@@ -195,15 +195,10 @@ public static class MirrorFormationFlow
         return false;
     }
 
-    private static PixelPoint[] SinnerSlots(VisualTarget anchor, double scale) =>
-        Enumerable.Range(0, 12).Select(index => new PixelPoint(
-            anchor.Center.X + (int)((-1800 + index % 6 * 270) * scale),
-            anchor.Center.Y + (int)((130 + index / 6 * 500) * scale))).ToArray();
-
     private static async Task<bool> MatchesOrderAsync(IGameSession s, GameFrame frame, IReadOnlyList<int> order, CancellationToken ct)
     {
         var scale = frame.Scale;
-        var slots = SinnerSlots(frame.Find("teams/identify_assets.png")!, scale);
+        var slots = TeamSelection.SinnerSlots(frame.Find("teams/identify_assets.png")!, scale);
         var selected = SelectedSinners(frame, slots, scale);
         if (order.Count == 0 || selected is null || selected.Count != order.Count || !selected.SetEquals(order)) return false;
         for (var index = 0; index < order.Count; index++)

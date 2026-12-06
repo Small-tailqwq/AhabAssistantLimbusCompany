@@ -48,41 +48,80 @@ public sealed class DailyCombatTests
     }
 
     [Theory]
-    [InlineData(LuxcavationKind.Experience)]
-    [InlineData(LuxcavationKind.Thread)]
-    public async Task AThreeBattleBatchSetsCountThenSelectsTeamAndConfirmsVictory(LuxcavationKind kind)
+    [InlineData(LuxcavationKind.Experience, 0, 12)]
+    [InlineData(LuxcavationKind.Thread, 0, 6)]
+    [InlineData(LuxcavationKind.Experience, 3, 12)]
+    [InlineData(LuxcavationKind.Thread, 12, 12)]
+    public async Task AThreeBattleBatchSetsCountThenSelectsTeamAndConfirmsVictory(LuxcavationKind kind, int initial, int maximum)
     {
         var stage = "entry";
+        var deployed = initial;
+        var slotsClicked = new List<PixelPoint>();
         var entry = kind == LuxcavationKind.Experience ? "luxcavation/exp_enter.png" : "luxcavation/thread_enter_assets.png";
+        var start = kind == LuxcavationKind.Experience ? "battle/chaim_to_battle_assets.png" : "battle/normal_to_battle_assets.png";
         var session = new FakeSession(() => stage switch
         {
             "entry" => new([entry, "luxcavation/thread_continuous_combat_show_box.png"]),
             "count" => new([entry, "luxcavation/continuous_combat_up_box.png"]),
             "levels" => new(["luxcavation/thread_consume.png", "luxcavation/thread_scroll_bar.png"]),
             "team" => new(["teams/identify_assets.png"]),
-            "start" => new(["battle/normal_to_battle_assets.png"]),
+            "start" => new([start, "teams/identify_assets.png"], [new($"{deployed}/{maximum}", 1, new(1138, 431, 82, 30))]),
             "victory" => new([], [Text("战斗胜利"), Text("确认")]),
             _ => new([])
         });
-        session.Action = rule => stage = rule switch
+        session.Action = rule =>
         {
-            "daily.luxcavation.open-count" => "count",
-            "daily.thread.open-levels" => "levels",
-            "daily.luxcavation.choose-level" => "team",
-            "team.choose-order" => "start",
-            "battle.start" => "victory",
-            "battle.confirm-settlement" => "done",
-            _ => stage
+            if (rule == "team.deploy-sinner")
+            {
+                slotsClicked.Add(session.Clicks[^1]);
+                deployed++;
+            }
+            stage = rule switch
+            {
+                "daily.luxcavation.open-count" => "count",
+                "daily.thread.open-levels" => "levels",
+                "daily.luxcavation.choose-level" => "team",
+                "team.choose-order" => "start",
+                "battle.start" when deployed > 0 => "victory",
+                "battle.confirm-settlement" => "done",
+                _ => stage
+            };
         };
         var result = await LuxcavationFlow.RunAsync(session, kind, 3, 1, new() { SelectTeamByOrder = true }, default);
 
         Assert.True(result);
         Assert.Equal(2, session.Actions.Count(rule => rule == "daily.luxcavation.increase-count"));
         Assert.Single(session.Actions, rule => rule == "team.choose-order");
+        Assert.Single(session.Actions, rule => rule == "battle.start");
+        var expectedSlots = Enumerable.Range(0, initial == 0 ? maximum : 0)
+            .Select(i => new PixelPoint(300 + 135 * (i % 6), 165 + 250 * (i / 6)));
+        Assert.Equal(expectedSlots, slotsClicked);
         Assert.Single(session.Actions, rule => rule == "battle.confirm-settlement");
         Assert.Equal("done", stage);
         Assert.True(session.Actions.IndexOf("daily.luxcavation.increase-count") < session.Actions.IndexOf("daily.luxcavation.choose-level"));
         Assert.NotEmpty(session.Reports);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EmptyOrderPromptIsDismissedBeforeSelectingAndAnUnconfirmedClickStopsTheBatch(bool countReadable)
+    {
+        var dialog = false;
+        var dismissed = false;
+        var session = new FakeSession(() => new(["teams/identify_assets.png", "battle/chaim_to_battle_assets.png"],
+            dialog ? [Text("请指定罪人的编队顺序。"), Text("确认")]
+            : dismissed && countReadable ? [new("0/12", 1, new(1138, 431, 82, 30))] : []));
+        session.Action = rule =>
+        {
+            if (rule == "battle.start") dialog = true;
+            if (rule == "team.confirm-empty-deployment") { dialog = false; dismissed = true; }
+        };
+
+        Assert.False(await BattleFlow.RunAsync(session, 1, true, default));
+        Assert.Equal(countReadable ? ["battle.start", "team.confirm-empty-deployment", "team.deploy-sinner"]
+            : new[] { "battle.start", "team.confirm-empty-deployment" }, session.Actions);
+        Assert.Contains("team.deployment-unconfirmed", session.Reports);
     }
 
     [Fact]

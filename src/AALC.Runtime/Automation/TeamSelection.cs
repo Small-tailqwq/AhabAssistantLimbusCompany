@@ -9,6 +9,11 @@ public static class TeamSelection
 {
     private static readonly ImageQuery[] Queries = [new("teams/identify_assets.png")];
 
+    internal static PixelPoint[] SinnerSlots(VisualTarget anchor, double scale) =>
+        Enumerable.Range(0, 12).Select(index => new PixelPoint(
+            anchor.Center.X + (int)((-1800 + index % 6 * 270) * scale),
+            anchor.Center.Y + (int)((130 + index / 6 * 500) * scale))).ToArray();
+
     public static async Task<bool> RunAsync(IGameSession s, int number, bool byOrder, CancellationToken ct)
     {
         s.Report("team.select", $"选择队伍 {number}");

@@ -25,6 +25,7 @@ public static class BattleFlow
         new("battle/battle_finish_confirm_assets.png")];
     private static readonly ImageQuery[] StartQueries = [new("battle/normal_to_battle_assets.png"),
         new("battle/chaim_to_battle_assets.png")];
+    private static readonly ImageQuery[] DailyStartQueries = [.. StartQueries, new("teams/identify_assets.png")];
     // 多目标匹配较慢，只在点击后按钮仍在、需要检查超员时使用。
     private static readonly ImageQuery[] ExcessQueries = [.. StartQueries, new("teams/selected.png", Multiple: true)];
     private static readonly ImageQuery[] BattleQueries = [new("base/waiting_assets.png"), new("battle/pause_assets.png"),
@@ -39,7 +40,7 @@ public static class BattleFlow
         Action? victorySeen = null)
     {
         s.Report("battle.start", "开始战斗");
-        if (!await StartAsync(s, ct)) return false;
+        if (!await StartAsync(s, purpose, ct)) return false;
         return await ContinueAsync(s, combatCount, events, ct, purpose, avoidSkill3, solo, victorySeen);
     }
 
@@ -311,19 +312,57 @@ public static class BattleFlow
         return (frame, false);
     }
 
-    private static async Task<bool> StartAsync(IGameSession s, CancellationToken ct)
+    private static async Task<bool> StartAsync(IGameSession s, BattlePurpose purpose, CancellationToken ct)
     {
         var clicked = false;
+        var needsDeployment = false;
+        var queries = purpose == BattlePurpose.Luxcavation ? DailyStartQueries : StartQueries;
         for (var attempt = 0; attempt <= 15; attempt++)
         {
             var search = attempt > 10 ? SearchMode.Aggressive : attempt > 5 ? SearchMode.Normal : SearchMode.Clam;
-            var frame = await s.ObserveAsync(StartQueries.Select(query => query with { Search = search }).ToArray(), ct);
+            var frame = await s.ObserveAsync(queries.Select(query => query with { Search = search }).ToArray(), ct);
             var button = frame.Find(StartQueries[0].Asset) ?? frame.Find(StartQueries[1].Asset);
             if (button is null)
             {
                 if (clicked) return true;
                 await s.DelayAsync(TimeSpan.FromMilliseconds(500), ct);
                 continue;
+            }
+            if (purpose == BattlePurpose.Luxcavation && frame.Find("teams/identify_assets.png") is { } anchor)
+            {
+                var count = await DeploymentCountAsync(s, frame, anchor, ct);
+                if (clicked || count is { Current: 0 })
+                {
+                    var dialog = await s.ReadTextAsync(frame, ct);
+                    if (IsEmptyDeploymentPrompt(dialog))
+                    {
+                        var confirm = dialog.FirstOrDefault(item => Normalize(item.Text) is "确认" or "confirm");
+                        if (confirm is null)
+                        {
+                            s.Report("team.deployment-unconfirmed", "未找到出场顺序提示的确认按钮");
+                            return false;
+                        }
+                        await s.ClickAsync(frame, new(confirm.Bounds.X + confirm.Bounds.Width / 2,
+                            confirm.Bounds.Y + confirm.Bounds.Height / 2), "team.confirm-empty-deployment", ct);
+                        await s.DelayAsync(TimeSpan.FromMilliseconds(500), ct);
+                        clicked = false;
+                        needsDeployment = true;
+                        continue;
+                    }
+                }
+                if (count is { Current: 0 } empty)
+                {
+                    if (!await FillEmptyDeploymentAsync(s, frame, anchor, empty.Maximum, ct)) return false;
+                    clicked = false;
+                    needsDeployment = false;
+                    continue;
+                }
+                if (count is { Current: > 0 }) needsDeployment = false;
+            }
+            if (needsDeployment)
+            {
+                s.Report("team.deployment-unconfirmed", "游戏提示未指定出场顺序，无法确认参战人数");
+                return false;
             }
             if (clicked)
             {
@@ -341,6 +380,58 @@ public static class BattleFlow
         }
         s.Report("battle.start-failed", "无法从编队页面进入战斗");
         return false;
+    }
+
+    private static bool IsEmptyDeploymentPrompt(IReadOnlyList<RecognizedText> text)
+    {
+        var message = Normalize(string.Concat(text.Select(item => item.Text)));
+        return message.Contains("没有指定编队顺序") || message.Contains("请指定罪人的编队顺序")
+            || message.Contains("deploymentorder") && (message.Contains("nosinner") || message.Contains("pleaseselect")
+                || message.Contains("pleaseassign") || message.Contains("pleaseset"));
+    }
+
+    private static async Task<(int Current, int Maximum)?> DeploymentCountAsync(IGameSession s, GameFrame frame,
+        VisualTarget anchor, CancellationToken ct)
+    {
+        var scale = frame.Scale;
+        var region = new PixelRect(anchor.Center.X - (int)(124 * scale), anchor.Center.Y + (int)(662 * scale),
+            (int)(164 * scale), (int)(60 * scale));
+        var entries = await s.ReadTextAsync(frame, ct, region, 2);
+        if (entries.Count != 1 || entries[0].Confidence < .85) return null;
+        var count = Regex.Match(entries[0].Text.Trim(), @"^([0-9]{1,2})\s*[/／]\s*([0-9]{1,2})$");
+        if (!count.Success) return null;
+        var maximum = int.Parse(count.Groups[2].Value);
+        return maximum is >= 1 and <= 12 ? (int.Parse(count.Groups[1].Value), maximum) : null;
+    }
+
+    private static async Task<bool> FillEmptyDeploymentAsync(IGameSession s, GameFrame frame, VisualTarget anchor,
+        int maximum, CancellationToken ct)
+    {
+        s.Report("team.empty-deployment", $"当前无人出场，按卡位顺序选择 {maximum} 名罪人");
+        var slots = TeamSelection.SinnerSlots(anchor, frame.Scale);
+        for (var index = 0; index < maximum; index++)
+        {
+            await s.ClickAsync(frame, slots[index], "team.deploy-sinner", ct);
+            var confirmed = false;
+            for (var poll = 0; poll < 5; poll++)
+            {
+                await s.DelayAsync(TimeSpan.FromMilliseconds(180), ct);
+                frame = await s.ObserveControlsAsync(DailyStartQueries, ct);
+                if (frame.Find("teams/identify_assets.png") is not { } currentAnchor
+                    || !StartQueries.Any(query => frame.Find(query.Asset) is not null)) break;
+                var count = await DeploymentCountAsync(s, frame, currentAnchor, ct);
+                if (count == (index + 1, maximum))
+                {
+                    confirmed = true;
+                    break;
+                }
+                if (count.HasValue && count != (index, maximum)) break;
+            }
+            if (confirmed) continue;
+            s.Report("team.deployment-unconfirmed", $"未确认第 {index + 1} 名罪人出场，停止开战");
+            return false;
+        }
+        return true;
     }
 
     private static async Task RemoveExcessAsync(IGameSession s, GameFrame frame, VisualTarget button, CancellationToken ct)
