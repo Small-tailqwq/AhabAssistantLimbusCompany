@@ -67,6 +67,8 @@ jobs:
           dotnet run --no-build -c Release --project src/AALC.Desktop -- --profile "$env:RUNNER_TEMP/profile" --startup-report "$env:RUNNER_TEMP/ready.json" --exit-after-ready
           $ready = Get-Content "$env:RUNNER_TEMP/ready.json" -Raw | ConvertFrom-Json
           if (-not $ready.windowVisible -or $ready.currentPage -ne "日常任务") { throw "Unexpected start page: $($ready.currentPage)" }
+          $heavy = @('OpenCvSharp', 'Microsoft.ML.OnnxRuntime')
+          if ($ready.loadedAssemblies | Where-Object { $_ -in $heavy }) { throw "Heavy vision runtime loaded during desktop startup" }
       - name: Exercise native macOS template matching
         if: runner.os == 'macOS'
         run: dotnet run --no-build -c Release --project src/AALC.Cli -- match assets/images/default/share/home/mail_assets.png home/mail_assets.png
@@ -85,7 +87,7 @@ jobs:
           test -f "$resources/scenarios/mail-rewards.json"
           test -z "$(find AAALC.app \( -iname '*onnx*' -o -iname '*clonehost*' -o -name Avalonia.Win32.dll -o -name AALC.Platform.Windows.dll \))"
           ./AAALC.app/Contents/MacOS/AAALC --profile "$RUNNER_TEMP/profile" --startup-report ready.json --exit-after-ready
-          python3 -c 'import json; ready=json.load(open("ready.json")); assert ready["windowVisible"] and ready["currentPage"] == "工具箱", ready'
+          python3 -c 'import json; ready=json.load(open("ready.json")); assert ready["windowVisible"] and ready["currentPage"] == "工具箱", ready; assert not ({"OpenCvSharp", "Microsoft.ML.OnnxRuntime"} & set(ready["loadedAssemblies"])), ready'
       - name: Upload verified macOS ZIP
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
