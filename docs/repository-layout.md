@@ -12,7 +12,7 @@
 | `src/AALC.Platform.Android` | macOS 入口使用的 ADB 设备发现、截图与触控 |
 | `src/AALC.Desktop`、`src/AALC.Cli` | Avalonia 与命令行入口 |
 | `src/AALC.Mcp` | stdio MCP 服务，通过当前用户管道连接桌面端 |
-| `src/AALC.CloneHost` | 独立 net48 RDP ActiveX 宿主 |
+| `modules/DesktopClone` | 可复用的桌面分身模块：生命周期、Windows 实现、net48 RDP 宿主与测试 |
 | `tests/AALC.Core.Tests` | 确定性 xUnit 测试 |
 | `tests/screenshots` | 截图测试集的 JSON 定义，图片位于外部数据目录 |
 | `scenarios` | 合成场景与配置示例 |

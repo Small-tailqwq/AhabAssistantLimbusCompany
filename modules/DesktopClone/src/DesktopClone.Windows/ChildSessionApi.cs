@@ -1,9 +1,8 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
-using AALC.Runtime.DesktopClone;
 
-namespace AALC.Platform.Windows.DesktopClone;
+namespace DesktopClone.Windows;
 
 /// <summary>Child Session 相关的 WTS 调用。</summary>
 internal static class ChildSessionApi

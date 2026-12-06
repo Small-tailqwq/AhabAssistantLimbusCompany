@@ -15,9 +15,9 @@ using AALC.Vision;
 namespace AALC.Desktop;
 
 /// <param name="Selected">主桌面选中的窗口；分身内进程没有选择，使用会话内唯一的游戏窗口。</param>
-/// <param name="LaunchArguments">窗口不存在时启动游戏的参数，见 <see cref="GameHost.OpenAsync"/>。</param>
+/// <param name="Launcher">窗口不存在或需要重启时拉起游戏；分身内借用主桌面的 Steam，见 <see cref="AALC.Platform.Windows.DesktopClone.CloneGameLauncher"/>。</param>
 internal sealed record GameTaskContext(string RepositoryRoot, string OcrModelsDirectory, TemplateOptions Templates,
-    GameWindowInfo? Selected, string Executable, string LaunchArguments, Action<RunEvent> Publish, Action<PixelFrame> FrameCaptured);
+    GameWindowInfo? Selected, IGameLauncher Launcher, Action<RunEvent> Publish, Action<PixelFrame> FrameCaptured);
 
 /// <summary>主窗口与分身内进程共用的任务组装，二者运行同一套流程代码。</summary>
 internal static class GameTasks
@@ -81,8 +81,8 @@ internal static class GameTasks
         RunRecordedAsync(context, "daily", options, async (directory, report) =>
     {
         GameSession? session = null;
-        using var window = await GameHost.OpenAsync(context.Selected, context.Executable,
-            message => report(new("", 0, "Daily", "game.launch", "Progress", null, 0, message)), token, context.LaunchArguments);
+        using var window = await GameHost.OpenAsync(context.Selected, context.Launcher,
+            message => report(new("", 0, "Daily", "game.launch", "Progress", null, 0, message)), token);
         using var matcher = new TemplateMatcher(context.RepositoryRoot, context.Templates);
         using var observer = new GameObserver(window, matcher, context.OcrModelsDirectory, directory, RecordingStorage.KeptFrames);
         observer.FrameCaptured += context.FrameCaptured;
@@ -111,8 +111,8 @@ internal static class GameTasks
             report(item);
         }
         GameSession? session = null;
-        using var window = await GameHost.OpenAsync(context.Selected, context.Executable,
-            message => Report(new("", 0, "Mirror", "game.launch", "Progress", null, 0, message)), token, context.LaunchArguments);
+        using var window = await GameHost.OpenAsync(context.Selected, context.Launcher,
+            message => Report(new("", 0, "Mirror", "game.launch", "Progress", null, 0, message)), token);
         using var matcher = new TemplateMatcher(context.RepositoryRoot, context.Templates);
         using var observer = new GameObserver(window, matcher, context.OcrModelsDirectory, directory, RecordingStorage.KeptFrames);
         observer.FrameCaptured += context.FrameCaptured;

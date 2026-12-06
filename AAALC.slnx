@@ -8,8 +8,13 @@
     <Project Path="src/AALC.Platform.Android/AALC.Platform.Android.csproj" />
     <Project Path="src/AALC.Cli/AALC.Cli.csproj" />
     <Project Path="src/AALC.Mcp/AALC.Mcp.csproj" />
-    <Project Path="src/AALC.CloneHost/AALC.CloneHost.csproj" />
     <Project Path="src/AALC.Desktop/AALC.Desktop.csproj" />
+  </Folder>
+  <Folder Name="/modules/DesktopClone/">
+    <Project Path="modules/DesktopClone/src/DesktopClone/DesktopClone.csproj" />
+    <Project Path="modules/DesktopClone/src/DesktopClone.Windows/DesktopClone.Windows.csproj" />
+    <Project Path="modules/DesktopClone/src/DesktopClone.Host/DesktopClone.Host.csproj" />
+    <Project Path="modules/DesktopClone/tests/DesktopClone.Tests/DesktopClone.Tests.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/AALC.Core.Tests/AALC.Core.Tests.csproj" />

@@ -9,7 +9,7 @@ dotnet build AAALC.slnx -c Release
 dotnet test tests/AALC.Core.Tests/AALC.Core.Tests.csproj -c Release
 ```
 
-桌面主程序为 `src/AALC.Desktop/bin/Release/net10.0-windows/AAALC.exe`；RDP 宿主由 net48 项目单独构建并复制到 `clone-host/`。
+桌面主程序为 `src/AALC.Desktop/bin/Release/net10.0-windows/AAALC.exe`；RDP 宿主由 `modules/DesktopClone/src/DesktopClone.Host`（net48）单独构建，以 `DesktopClone.Host.exe` 复制到 `clone-host/`。
 
 ## macOS 构建与发布目录
 

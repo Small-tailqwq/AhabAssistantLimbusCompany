@@ -2,13 +2,14 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 
-namespace AALC.Platform.Windows.DesktopClone;
+namespace DesktopClone.Windows;
 
 /// <summary>
-/// 把进程投递到 Child Session。没有 SeTcb 时无法 CreateProcessAsUser，临时任务计划的 RunEx 是唯一的跨会话启动入口。
-/// 分身内进程用受限令牌运行：Steam 与游戏由它拉起，保持普通权限，与主桌面的日常运行一致。
+/// 以当前用户的普通权限把进程投递到指定会话。没有 SeTcb 时无法 CreateProcessAsUser，
+/// 临时任务计划的 RunEx（TASK_RUN_USE_SESSION_ID）是唯一的跨会话启动入口。
+/// 主程序以管理员运行时，也用它在主会话启动需要保持普通权限的程序。
 /// </summary>
-internal static class CloneTaskLauncher
+public static class SessionLauncher
 {
     private const int ActionExecute = 0;
     private const int CreateTask = 2;
@@ -19,18 +20,21 @@ internal static class CloneTaskLauncher
     private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan StatePoll = TimeSpan.FromSeconds(.2);
 
-    public static void Launch(string executable, string arguments, string workingDirectory, int sessionId, CancellationToken cancellationToken)
+    /// <param name="taskPrefix">临时任务名前缀，便于在任务计划程序里识别来源。</param>
+    public static void Launch(string executable, string arguments, string workingDirectory, int sessionId,
+        CancellationToken cancellationToken, string taskPrefix = "DesktopClone")
     {
-        if (!File.Exists(executable)) throw new FileNotFoundException("分身内进程的启动程序不存在", executable);
-        var account = WindowsIdentity.GetCurrent().Name;
-        var taskName = $"AAALC-DesktopClone-Launch-{Guid.NewGuid():N}";
+        if (!File.Exists(executable)) throw new FileNotFoundException("要启动的程序不存在", executable);
+        string account;
+        using (var identity = WindowsIdentity.GetCurrent()) account = identity.Name;
+        var taskName = $"{taskPrefix}-Launch-{Guid.NewGuid():N}";
         dynamic scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true)!)!;
         scheduler.Connect();
         cancellationToken.ThrowIfCancellationRequested();
         dynamic root = scheduler.GetFolder("\\");
         dynamic definition = scheduler.NewTask(0);
-        definition.RegistrationInfo.Author = "AAALC";
-        definition.RegistrationInfo.Description = $"临时启动 AAALC 到 Windows Child Session {sessionId}";
+        definition.RegistrationInfo.Author = taskPrefix;
+        definition.RegistrationInfo.Description = $"临时启动 {Path.GetFileName(executable)} 到会话 {sessionId}";
         definition.Settings.Enabled = true;
         definition.Settings.Hidden = true;
         definition.Settings.AllowDemandStart = true;
@@ -51,14 +55,15 @@ internal static class CloneTaskLauncher
             cancellationToken.ThrowIfCancellationRequested();
             // user 必须传空串：任务以已登录目标会话的当前用户身份交互式启动。
             dynamic? running = registered.RunEx(null, RunUseSessionId, sessionId, "");
-            if (running is null) throw new InvalidOperationException("任务计划程序没有返回 Child Session 运行实例");
+            if (running is null) throw new InvalidOperationException("任务计划程序没有返回运行实例");
             if (WaitUntilLeavesQueue(running, cancellationToken) == StateQueued)
-                throw new TimeoutException($"Child Session 启动任务在 {StartTimeout.TotalSeconds:0} 秒内仍在排队，任务计划程序未创建进程");
+                throw new TimeoutException($"启动任务在 {StartTimeout.TotalSeconds:0} 秒内仍在排队，任务计划程序未创建进程");
         }
         finally
         {
+            // 删除失败不能覆盖启动本身的异常；残留任务没有触发器，不会再次运行。
             try { root.DeleteTask(taskName, 0); }
-            catch (COMException) { }
+            catch (Exception exception) when (exception is COMException or UnauthorizedAccessException or FileNotFoundException) { }
         }
     }
 

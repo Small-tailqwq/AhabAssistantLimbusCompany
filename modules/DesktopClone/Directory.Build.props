@@ -1,0 +1,9 @@
+<Project>
+  <!-- 不导入外层仓库的配置，模块拷到其他仓库时构建结果一致。 -->
+  <PropertyGroup>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>14</LangVersion>
+    <Product>DesktopClone</Product>
+  </PropertyGroup>
+</Project>

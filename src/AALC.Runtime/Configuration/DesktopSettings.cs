@@ -17,7 +17,8 @@ public sealed record AppSettings(string StartPage = "daily", bool ShowMonitorOnR
     bool RememberAngela = false);
 
 /// <summary>桌面分身的行为偏好。</summary>
-public sealed record CloneSettings(bool RunTasksInClone = false, bool ShowWindowOnStart = true, bool IgnoreRemoteControlWarning = false);
+public sealed record CloneSettings(bool RunTasksInClone = false, bool ShowWindowOnStart = true, bool IgnoreRemoteControlWarning = false,
+    bool MuteOnStart = false, bool BlockInputOnStart = true);
 
 [JsonSerializable(typeof(DesktopSettings))]
 [JsonSourceGenerationOptions(WriteIndented = true)]

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 平台无关部分：生命周期控制器、契约、行协议、分身内客户端。 -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>14</LangVersion>
+    <RootNamespace>DesktopClone</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup><InternalsVisibleTo Include="DesktopClone.Tests" /></ItemGroup>
+</Project>

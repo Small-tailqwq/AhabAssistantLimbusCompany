@@ -1,18 +1,17 @@
-using System.Text.Json;
-using AALC.Core.Features.Daily;
-using AALC.Core.Features.Mirror;
-using AALC.Runtime.Mail;
-using AALC.Runtime.Configuration;
-
-namespace AALC.Runtime.DesktopClone;
+namespace DesktopClone;
 
 public enum CloneState { Idle, Connecting, LaunchingWorker, Ready, Running, Stopping, Error }
 public enum CloneCheckStatus { Passed, Warning, Failed }
+/// <summary>检查项的类别，界面按类别筛选，不依赖显示名。</summary>
+public enum CloneCheckKind { General, RemoteControl, Application }
 
+/// <param name="Muted">实际生效的静音状态，由宿主回报；窗口隐藏时自动静音也计入。</param>
+/// <param name="MuteRequested">用户要求的静音状态。</param>
+/// <param name="InputBlocked">实际生效的输入阻止状态。</param>
 public sealed record CloneSnapshot(CloneState State, string Status, int? SessionId, bool IsActive,
-    bool WindowVisible, bool Muted, bool InputBlocked);
+    bool WindowVisible, bool Muted, bool InputBlocked, bool MuteRequested = false);
 
-public sealed record CloneCheckItem(string Name, CloneCheckStatus Status, string Detail);
+public sealed record CloneCheckItem(string Name, CloneCheckStatus Status, string Detail, CloneCheckKind Kind = CloneCheckKind.General);
 
 public sealed record CloneCompatibility(IReadOnlyList<CloneCheckItem> Items, bool NeedsElevation = false, bool CanEnableRemoteDesktop = false)
 {
@@ -26,12 +25,20 @@ public sealed record ChildSessionProbe(int? Id, bool Stale = false);
 
 public sealed record CloneHostStart(string PipeName, int Width, int Height, int RdpPort, bool Show);
 public sealed record CloneWorkerStart(int SessionId, string PipeName);
-public sealed record CloneStartOptions(bool ShowWindow = true, bool EnableRemoteDesktop = false, bool SuppressAutoruns = true);
+/// <param name="BlockInput">就绪后立即阻止用户输入，避免误触打断自动化。</param>
+public sealed record CloneStartOptions(bool ShowWindow = true, bool EnableRemoteDesktop = false, bool SuppressAutoruns = true,
+    bool Muted = false, bool BlockInput = false);
 
 public sealed class CloneException(string message, Exception? inner = null) : Exception(message, inner);
 
+public enum CloneRunOutcome { Completed, Failed, Cancelled }
+
+/// <param name="Payload">分身内进程回传的应用数据，模块不解释。</param>
+public sealed record CloneRunResult(CloneRunOutcome Outcome, string Reason, string Payload = "");
+
 public interface ICloneHostProcess : IDisposable
 {
+    int Id { get; }
     bool HasExited { get; }
     int ExitCode { get; }
     Task WaitForExitAsync(CancellationToken cancellationToken);
@@ -53,8 +60,8 @@ public interface ICloneSystem
     void LogoffChildSession(int sessionId);
     ICloneHostProcess StartHost(CloneHostStart start);
     void LaunchWorker(CloneWorkerStart start, CancellationToken cancellationToken);
-    /// <summary>主桌面仍有游戏或 Steam 时返回说明；游戏和 Steam 只能在分身内运行。</summary>
-    string? FindGameConflict(int? childSessionId);
+    /// <summary>取得同一用户下的分身生命周期锁；同一时间只能有一个分身。拿不到时返回 null。</summary>
+    IDisposable? TryAcquireLifecycle();
 }
 
 public interface ICloneConnection
@@ -73,11 +80,12 @@ public interface ICloneTransport : IDisposable
     void Start(Action<ICloneConnection, string[]> onMessage, Action<ICloneConnection> onDisconnect);
 }
 
+/// <summary>接收分身内进程在任务期间回传的数据。回调在管道线程上执行，抛出的异常只记日志。</summary>
 public interface ICloneRunObserver
 {
-    void OnEvent(RunEvent item);
+    void OnEvent(string payload);
     void OnFrame(long id, byte[] jpeg);
-    void OnMirrorQueue(string path);
+    void OnMessage(string kind, string payload);
 }
 
 public sealed record CloneTimings
@@ -89,28 +97,19 @@ public sealed record CloneTimings
     public TimeSpan SessionStop { get; init; } = TimeSpan.FromSeconds(3);
     public TimeSpan WorkerExit { get; init; } = TimeSpan.FromSeconds(.75);
     public TimeSpan HostLogoff { get; init; } = TimeSpan.FromSeconds(4);
+    /// <summary>失败清理和启动取消时的注销时限。</summary>
+    public TimeSpan Cleanup { get; init; } = TimeSpan.FromSeconds(8);
+    /// <summary>终止宿主后等待它退出的时限，不受注销总时限约束。</summary>
+    public TimeSpan HostTerminate { get; init; } = TimeSpan.FromSeconds(1.5);
     public TimeSpan Send { get; init; } = TimeSpan.FromSeconds(1);
     public TimeSpan Poll { get; init; } = TimeSpan.FromSeconds(.1);
 }
 
-/// <summary>交给分身内进程执行的任务。配置经文件传递，主程序仍是配置的唯一写入者。</summary>
-public sealed record CloneTaskRequest(string Kind, string RepositoryRoot, string OcrModelsDirectory, string GameLanguage,
-    string GameTheme, DailyOptions? Daily = null, MirrorOptions? Mirror = null, LaunchSettings? Launch = null)
+/// <param name="BeforeRun">每次发送任务前调用，参数为分身会话 ID；抛出 <see cref="CloneException"/> 可拒绝本次任务。</param>
+public sealed record CloneControllerOptions
 {
-    public const string DailyKind = "daily";
-    public const string MirrorKind = "mirror";
-    public const string LaunchKind = "launch";
-
-    /// <summary>写入数据根而不是系统临时目录：两个会话的 TEMP 不同，证据也不能落到 C 盘。</summary>
-    public string Save()
-    {
-        var directory = EvidencePaths.RequireExternalPath(Path.Combine(EvidencePaths.ResolveRoot(), "clone", "requests"));
-        Directory.CreateDirectory(directory);
-        var path = EvidencePaths.RequireExternalPath(Path.Combine(directory, $"{DateTime.Now:yyyyMMdd-HHmmss-fff}.json"));
-        File.WriteAllText(path, JsonSerializer.Serialize(this));
-        return path;
-    }
-
-    public static CloneTaskRequest Load(string path) =>
-        JsonSerializer.Deserialize<CloneTaskRequest>(File.ReadAllText(path)) ?? throw new InvalidDataException("分身任务请求为空");
+    public CloneTimings Timings { get; init; } = new();
+    public int DesktopWidth { get; init; } = 1920;
+    public int DesktopHeight { get; init; } = 1080;
+    public Func<int, CancellationToken, Task>? BeforeRun { get; init; }
 }

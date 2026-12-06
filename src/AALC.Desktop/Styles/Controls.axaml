@@ -101,4 +101,6 @@
  <!-- 状态点 -->
  <Style Selector="Ellipse.status"><Setter Property="Width" Value="7"/><Setter Property="Height" Value="7"/><Setter Property="Fill" Value="{DynamicResource TextTertiaryBrush}"/></Style>
  <Style Selector="Ellipse.status.running"><Setter Property="Fill" Value="{DynamicResource AccentBrush}"/></Style>
+ <Style Selector="Ellipse.status.connecting"><Setter Property="Fill" Value="{DynamicResource HighlightBrush}"/></Style>
+ <Style Selector="Ellipse.status.error"><Setter Property="Fill" Value="{DynamicResource DangerTextBrush}"/></Style>
 </Styles>

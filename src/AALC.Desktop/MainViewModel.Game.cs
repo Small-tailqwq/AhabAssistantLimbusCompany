@@ -1,3 +1,4 @@
+using AALC.Platform.Windows;
 using AALC.Platform.Windows.Tools;
 using AALC.Runtime.Tools;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -42,7 +43,7 @@ public partial class MainViewModel
         string.IsNullOrWhiteSpace(GameDirectory) ? "" : Path.Combine(GameDirectory, GameInstallation.ExecutableName);
 
     private GameTaskContext NewTaskContext() => new(RepositoryRoot, OcrModelsDirectory, new(GameLanguage, GameTheme),
-        SelectedWindow, GameExecutable(), "", Publish, UpdatePreview);
+        SelectedWindow, new LocalGameLauncher(GameExecutable()), Publish, UpdatePreview);
 
     private void SaveGameDirectory()
     {

@@ -6,6 +6,8 @@ using AALC.Runtime;
 using AALC.Runtime.Configuration;
 using AALC.Runtime.DesktopClone;
 using AALC.Runtime.Mail;
+using DesktopClone;
+using DesktopClone.Windows;
 
 namespace AALC.Cli;
 
@@ -21,23 +23,27 @@ internal static class CloneCommands
     private static readonly TimeSpan MirrorRunTimeout = TimeSpan.FromMinutes(90);
     private static readonly TimeSpan LogoffTimeout = TimeSpan.FromSeconds(30);
 
-    private sealed class Observer(Action<string> report, string? framePath = null) : ICloneRunObserver
+    private sealed class Observer(Action<string> report, string? framePath = null)
     {
         public int Frames { get; private set; }
         public TaskCompletionSource FirstEvent { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public void OnEvent(RunEvent item)
+        public ICloneRunObserver Adapter => new LimbusCloneObserver(OnEvent, OnFrame, OnMirrorQueue, report);
+
+        private void OnEvent(RunEvent item)
         {
             report($"event {item.Rule} {item.Detail}");
             FirstEvent.TrySetResult();
         }
-        public void OnFrame(long id, byte[] jpeg)
+
+        private void OnFrame(long id, byte[] jpeg)
         {
             if (Frames++ == 0) report($"first frame {id} {jpeg.Length} bytes");
             if (framePath is null) return;
             try { File.WriteAllBytes(framePath, jpeg); }
             catch (IOException) { }
         }
-        public void OnMirrorQueue(string path)
+
+        private void OnMirrorQueue(string path)
         {
             report($"mirror queue {path}");
             try { File.Delete(path); }
@@ -63,12 +69,13 @@ internal static class CloneCommands
         };
     }
 
-    private static WindowsCloneSystem OpenSystem(string executable, string dataRoot)
-    {
-        var directory = Path.GetDirectoryName(executable)!;
-        return new(Path.Combine(directory, "clone-host", "AAALC.CloneHost.exe"),
-            start => (executable, CloneProtocol.WorkerArguments(start, dataRoot), directory));
-    }
+    private static WindowsCloneSystem OpenSystem(string executable, string dataRoot) => new(LimbusClone.SystemOptions(executable, dataRoot));
+
+    private static CloneController OpenController(WindowsCloneSystem system, Action<string> report) =>
+        new(system, new ClonePipeServer(log: report), report, LimbusClone.ControllerOptions());
+
+    private static async Task<RunResult> RunAsync(CloneController controller, CloneTaskRequest request, Observer observer, CancellationToken ct) =>
+        LimbusClone.FromClone(await controller.RunAsync(request.Save(), observer.Adapter, ct));
 
     /// <summary>
     /// 无窗口地在分身内运行镜牢并领取结算奖励，用保存的配置，配置文件只读，队伍轮换只记入日志。
@@ -90,7 +97,7 @@ internal static class CloneCommands
         var compatibility = system.CheckCompatibility(null);
         foreach (var item in compatibility.Items) Report($"check {item.Status} {item.Name}: {item.Detail}");
         if (!compatibility.Supported) return 1;
-        using var controller = new DesktopCloneController(system, new ClonePipeServer($"AAALC.mirror.{Environment.ProcessId}", Report), Report);
+        using var controller = OpenController(system, Report);
         var passed = false;
         try
         {
@@ -102,9 +109,9 @@ internal static class CloneCommands
             running.CancelAfter(MirrorRunTimeout * runs);
             using var watcher = new Timer(_ => { if (File.Exists(stopFile)) running.Cancel(); }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
             var request = new CloneTaskRequest(CloneTaskRequest.MirrorKind, settings.RepositoryRoot, settings.OcrModelsDirectory,
-                settings.GameLanguage, settings.GameTheme, Mirror: options);
+                settings.GameLanguage, settings.GameTheme, Mirror: options, GameExecutable: settings.GameExecutablePath);
             var observer = new Observer(Report, Path.Combine(logs, "mirror-latest.jpg"));
-            var result = await controller.RunAsync(request.Save(), observer, running.Token);
+            var result = await RunAsync(controller, request, observer, running.Token);
             Report($"run {result.Outcome} {result.Reason} observations={result.Observations} frames={observer.Frames}");
             passed = result.Outcome == RunOutcome.Completed;
         }
@@ -134,7 +141,7 @@ internal static class CloneCommands
         var compatibility = system.CheckCompatibility(null);
         foreach (var item in compatibility.Items) Report($"check {item.Status} {item.Name}: {item.Detail}");
         if (!compatibility.Supported) return 1;
-        using var controller = new DesktopCloneController(system, new ClonePipeServer($"AAALC.verify.{Environment.ProcessId}", Report), Report);
+        using var controller = OpenController(system, Report);
         var passed = false;
         try
         {
@@ -142,7 +149,8 @@ internal static class CloneCommands
             starting.CancelAfter(StartTimeout);
             await controller.StartAsync(new(ShowWindow: false), starting.Token);
             Report($"ready session={controller.Snapshot.SessionId}");
-            await VerifyToggleAsync(controller.SetMuted, () => controller.Snapshot.Muted, "mute", Report);
+            // 隐藏的宿主始终静音，实际状态不随开关变化，这里核对请求的回显。
+            await VerifyToggleAsync(controller.SetMuted, () => controller.Snapshot.MuteRequested, "mute", Report);
             await VerifyToggleAsync(controller.SetInputBlocked, () => controller.Snapshot.InputBlocked, "input", Report);
             passed = args.Length != 3 || await VerifyTasksAsync(controller, root, Report, ct);
         }
@@ -172,7 +180,7 @@ internal static class CloneCommands
         }
     }
 
-    private static async Task<bool> VerifyTasksAsync(DesktopCloneController controller, string? repository, Action<string> report, CancellationToken ct)
+    private static async Task<bool> VerifyTasksAsync(CloneController controller, string? repository, Action<string> report, CancellationToken ct)
     {
         var root = repository ?? throw new ArgumentException("找不到资源仓库");
         var models = Path.Combine(root, "assets", "models", "ocr");
@@ -184,14 +192,14 @@ internal static class CloneCommands
         using (var running = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
             running.CancelAfter(RunTimeout);
-            var completed = await controller.RunAsync(Request().Save(), observer, running.Token);
+            var completed = await RunAsync(controller, Request(), observer, running.Token);
             report($"run {completed.Outcome} {completed.Reason} observations={completed.Observations} frames={observer.Frames}");
             if (completed.Outcome != RunOutcome.Completed) return false;
         }
 
         var stopping = new Observer(report);
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var run = controller.RunAsync(Request().Save(), stopping, cancellation.Token);
+        var run = RunAsync(controller, Request(), stopping, cancellation.Token);
         await Task.WhenAny(stopping.FirstEvent.Task, Task.Delay(TimeSpan.FromSeconds(30), ct));
         cancellation.Cancel();
         var stopped = await run;

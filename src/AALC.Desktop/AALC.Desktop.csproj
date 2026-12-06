@@ -25,16 +25,17 @@
   </ItemGroup>
   <!-- 分身用 dynamic 调用任务计划和 WMI，裁剪发布时保留 C# 运行时绑定。 -->
   <ItemGroup Condition="'$(AalcMacOS)' != 'true'"><TrimmerRootAssembly Include="Microsoft.CSharp" /></ItemGroup>
-  <!-- RDP 宿主是 net48 独立进程，只取构建产物，不作为程序集引用。 -->
+  <!-- RDP 宿主是 net48 独立进程（modules/DesktopClone），只取构建产物，不作为程序集引用。 -->
   <ItemGroup Condition="'$(AalcMacOS)' != 'true'">
     <Compile Remove="Mac/**/*.cs" />
     <AvaloniaXaml Remove="Mac/**/*.axaml" />
-    <ProjectReference Include="../AALC.CloneHost/AALC.CloneHost.csproj" ReferenceOutputAssembly="false" Private="false"
+    <ProjectReference Include="../../modules/DesktopClone/src/DesktopClone.Host/DesktopClone.Host.csproj" ReferenceOutputAssembly="false" Private="false"
       SetTargetFramework="TargetFramework=net48" SkipGetTargetFrameworkProperties="true" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishTrimmed;TrimMode" />
-    <None Include="../AALC.CloneHost/bin/$(Configuration)/net48/AAALC.CloneHost.exe" Link="clone-host/AAALC.CloneHost.exe"
+    <None Include="../../modules/DesktopClone/src/DesktopClone.Host/bin/$(Configuration)/net48/DesktopClone.Host.exe" Link="clone-host/DesktopClone.Host.exe"
       CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="../AALC.CloneHost/bin/$(Configuration)/net48/AAALC.CloneHost.exe.config" Link="clone-host/AAALC.CloneHost.exe.config"
+    <None Include="../../modules/DesktopClone/src/DesktopClone.Host/bin/$(Configuration)/net48/DesktopClone.Host.exe.config" Link="clone-host/DesktopClone.Host.exe.config"
       CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="Assets/Logo.ico" Link="clone-host/AAALC.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup Condition="'$(AalcMacOS)' == 'true'">
     <PackageReference Include="Avalonia.Native" Version="12.0.3" />

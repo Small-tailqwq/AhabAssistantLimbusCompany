@@ -3,7 +3,7 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
-namespace AALC.CloneHost
+namespace DesktopClone.Host
 {
     internal static class NativeMethods
     {
@@ -36,6 +36,10 @@ namespace AALC.CloneHost
         internal static extern bool EnableWindow(
             IntPtr windowHandle,
             [MarshalAs(UnmanagedType.Bool)] bool enable);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool IsWindowEnabled(IntPtr windowHandle);
 
         [DllImport("dwmapi.dll")]
         internal static extern int DwmSetWindowAttribute(
@@ -105,6 +109,7 @@ namespace AALC.CloneHost
         private bool _connectionAttemptInProgress;
         private bool _connectionFailureReported;
         private bool _disconnectRequested;
+        private bool _inputBlocked;
 
         internal event EventHandler<RdpFailureEventArgs> ConnectionFailed;
         internal event EventHandler LoginCompleted;
@@ -133,41 +138,23 @@ namespace AALC.CloneHost
             }
         }
 
-        /// <summary>
-        /// 连接完成后重新套用 SmartSizing，并回报是否真的生效。
-        /// </summary>
+        /// <summary>连接完成后重新套用 SmartSizing。</summary>
         /// <remarks>
         /// 在 Connect() 之前设置的 SmartSizing 不会作用于已协商的会话：远端画面
         /// 按 1:1 画在控件左上角，控件其余区域由 OCX 自绘成白色。AxHost 的
         /// BackColor 到不了被宿主的 OCX，所以只能让缩放真正生效，或者不要把控件
         /// 放大到超过会话分辨率。
         /// </remarks>
-        /// <summary>回读连接实际生效的音频重定向模式（0 送回客户端，1 远端播放，2 关闭）。</summary>
-        internal int GetAudioRedirectionMode()
+        internal void ApplySmartSizing()
         {
             try
             {
                 dynamic client = GetOcx();
-                return Convert.ToInt32(client.AdvancedSettings7.AudioRedirectionMode);
+                client.AdvancedSettings7.SmartSizing = true;
             }
             catch
             {
-                return -1;
-            }
-        }
-
-        internal bool ApplySmartSizing()
-        {
-            try
-            {
-                dynamic client = GetOcx();
-                dynamic advancedSettings = client.AdvancedSettings7;
-                advancedSettings.SmartSizing = true;
-                return Convert.ToBoolean(advancedSettings.SmartSizing);
-            }
-            catch
-            {
-                return false;
+                // 缩放失败只影响画面比例，HostForm 的布局保证控件不超过会话分辨率。
             }
         }
 
@@ -195,9 +182,8 @@ namespace AALC.CloneHost
             advancedSettings.EnableCredSspSupport = true;
             advancedSettings.EnableWindowsKey = 1;
             advancedSettings.SmartSizing = true;
-            // 0 = 把远端声音送回客户端播放。这本来就是默认值，但分身自始至终
-            // 没有声音，显式写死并在连接后回读，用来区分"客户端没请求重定向"
-            // 和"客户端请求了但子会话没把音频送过来"。
+            // 0 = 把远端声音送回客户端播放，由本进程的音频会话负责静音。
+            // 与默认值相同，显式写明，免得静音逻辑依赖一个隐含默认值。
             advancedSettings.AudioRedirectionMode = 0;
 
             object connectToChildSession = true;
@@ -250,12 +236,29 @@ namespace AALC.CloneHost
             return !_connectionAttemptInProgress;
         }
 
-        internal void SetInputBlocked(bool blocked)
+        /// <summary>阻止或恢复输入，返回实际生效的阻止状态。</summary>
+        /// <remarks>
+        /// 句柄尚未创建时控件收不到任何输入，按请求值返回；句柄创建（含重建）时
+        /// 由 <see cref="OnHandleCreated"/> 补上窗口禁用状态。
+        /// </remarks>
+        internal bool SetInputBlocked(bool blocked)
         {
+            _inputBlocked = blocked;
             TabStop = !blocked;
-            if (IsHandleCreated)
+            if (!IsHandleCreated)
             {
-                NativeMethods.EnableWindow(Handle, !blocked);
+                return blocked;
+            }
+            NativeMethods.EnableWindow(Handle, !blocked);
+            return !NativeMethods.IsWindowEnabled(Handle);
+        }
+
+        protected override void OnHandleCreated(EventArgs eventArgs)
+        {
+            base.OnHandleCreated(eventArgs);
+            if (_inputBlocked)
+            {
+                NativeMethods.EnableWindow(Handle, false);
             }
         }
 

@@ -14,28 +14,37 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using DesktopClone;
+using DesktopClone.Windows;
 
 namespace AALC.Desktop;
 
 public sealed record CloneCheckRow(string Name, string Detail, bool Passed, bool Warning, bool Failed);
 
-public partial class MainViewModel : ICloneRunObserver
+public partial class MainViewModel
 {
     private static readonly TimeSpan CloneLogoffTimeout = TimeSpan.FromSeconds(30);
-    private DesktopCloneController? cloneController;
+    // 宿主没有回显时，开关在这段时间后退回实际状态。
+    private static readonly TimeSpan CloneEchoTimeout = TimeSpan.FromSeconds(2);
+    private CloneController? cloneController;
     private WindowsCloneSystem? cloneSystem;
     private Action? confirmedCloneAction;
     private bool cloneRiskAccepted;
     private bool cloneCheckedOnce;
-    private bool cloneMuted;
-    private bool cloneInputBlocked;
+    private bool cloneStopping;
+    private bool cloneSoundOn = true;
+    private bool cloneInputOn;
     private bool cloneWindowVisible;
+    private CloneSnapshot? lastConnectedSnapshot;
+    private CancellationTokenSource? cloneStartCancellation;
 
     public ObservableCollection<CloneCheckRow> CloneChecks { get; } = [];
     [ObservableProperty] private bool cloneChecked;
     [ObservableProperty] private bool runTasksInClone;
     [ObservableProperty] private bool showCloneOnStart = true;
     [ObservableProperty] private bool ignoreCloneRemoteWarning;
+    [ObservableProperty] private bool muteCloneOnStart;
+    [ObservableProperty] private bool blockCloneInputOnStart = true;
     [ObservableProperty] private string cloneStatus = "未启动";
     [ObservableProperty] private string cloneError = "";
     [ObservableProperty] private bool cloneNeedsElevation;
@@ -44,53 +53,69 @@ public partial class MainViewModel : ICloneRunObserver
     [ObservableProperty] private string cloneConfirmLabel = "";
     [ObservableProperty] private bool cloneConfirmationDanger;
     [ObservableProperty] private bool cloneConfirming;
+    [ObservableProperty] private bool cloneConnecting;
+    [ObservableProperty] private bool cloneFailed;
     [ObservableProperty]
-    [NotifyCanExecuteChangedFor(nameof(StartCloneCommand))]
-    [NotifyCanExecuteChangedFor(nameof(StopCloneCommand))]
-    [NotifyPropertyChangedFor(nameof(CloneIdle))]
+    [NotifyCanExecuteChangedFor(nameof(ToggleCloneCommand))]
+    [NotifyPropertyChangedFor(nameof(CloneIdle), nameof(CloneActionLabel))]
     private bool cloneActive;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(CloneIdle))]
-    [NotifyCanExecuteChangedFor(nameof(StartCloneCommand))]
+    [NotifyCanExecuteChangedFor(nameof(ToggleCloneCommand))]
     private bool cloneBusy;
     [ObservableProperty] private bool cloneConnected;
     public bool CloneIdle => !CloneActive && !CloneBusy;
+    public string CloneActionLabel => CloneActive ? "停止并注销" : "启动分身";
 
     public bool CloneWindowVisible
     {
         get => cloneWindowVisible;
-        set { if (SetProperty(ref cloneWindowVisible, value)) cloneController?.ShowWindow(value); }
-    }
-    public bool CloneMuted
-    {
-        get => cloneMuted;
-        set { if (SetProperty(ref cloneMuted, value)) cloneController?.SetMuted(value); }
-    }
-    public bool CloneInputBlocked
-    {
-        get => cloneInputBlocked;
-        set { if (SetProperty(ref cloneInputBlocked, value)) cloneController?.SetInputBlocked(value); }
+        set { if (SetProperty(ref cloneWindowVisible, value)) SendCloneToggle(controller => controller.ShowWindow(value)); }
     }
 
-    private WindowsCloneSystem CloneSystem => cloneSystem ??= new(
-        Path.Combine(AppContext.BaseDirectory, "clone-host", "AAALC.CloneHost.exe"), WorkerCommand);
+    /// <summary>开关显示宿主回报的实际状态；失败时回到实际值。</summary>
+    public bool CloneSoundOn
+    {
+        get => cloneSoundOn;
+        set
+        {
+            if (!SetProperty(ref cloneSoundOn, value)) return;
+            MuteCloneOnStart = !value;
+            SendCloneToggle(controller => controller.SetMuted(!value));
+        }
+    }
+
+    public bool CloneInputOn
+    {
+        get => cloneInputOn;
+        set
+        {
+            if (!SetProperty(ref cloneInputOn, value)) return;
+            BlockCloneInputOnStart = !value;
+            SendCloneToggle(controller => controller.SetInputBlocked(!value));
+        }
+    }
+
+    private void SendCloneToggle(Action<CloneController> send)
+    {
+        if (cloneController is not { } controller) return;
+        send(controller);
+        DispatcherTimer.RunOnce(ApplyCloneSnapshot, CloneEchoTimeout);
+    }
+
+    private WindowsCloneSystem CloneSystem => cloneSystem ??= new(LimbusClone.SystemOptions(
+        Environment.ProcessPath ?? throw new CloneException("无法确定 AAALC 程序路径"), EvidencePaths.ResolveRoot()));
 
     /// <summary>首次使用时创建，不计入主界面启动。</summary>
-    private DesktopCloneController Clone
+    private CloneController Clone
     {
         get
         {
             if (cloneController is not null) return cloneController;
             var server = new ClonePipeServer(log: LogClone);
-            cloneController = new(CloneSystem, server, LogClone);
+            cloneController = new(CloneSystem, server, LogClone, LimbusClone.ControllerOptions());
             cloneController.Changed += () => Dispatcher.UIThread.Post(ApplyCloneSnapshot);
             return cloneController;
         }
-    }
-
-    private static (string, string, string) WorkerCommand(CloneWorkerStart start)
-    {
-        var executable = Environment.ProcessPath ?? throw new CloneException("无法确定 AAALC 程序路径");
-        return (executable, CloneProtocol.WorkerArguments(start, EvidencePaths.ResolveRoot()), Path.GetDirectoryName(executable)!);
     }
 
     private static void LogClone(string message)
@@ -110,9 +135,12 @@ public partial class MainViewModel : ICloneRunObserver
         RunTasksInClone = settings.RunTasksInClone;
         ShowCloneOnStart = settings.ShowWindowOnStart;
         IgnoreCloneRemoteWarning = settings.IgnoreRemoteControlWarning;
+        MuteCloneOnStart = settings.MuteOnStart;
+        BlockCloneInputOnStart = settings.BlockInputOnStart;
     }
 
-    private CloneSettings GetCloneSettings() => new(RunTasksInClone, ShowCloneOnStart, IgnoreCloneRemoteWarning);
+    private CloneSettings GetCloneSettings() =>
+        new(RunTasksInClone, ShowCloneOnStart, IgnoreCloneRemoteWarning, MuteCloneOnStart, BlockCloneInputOnStart);
 
     private void SaveCloneSettings()
     {
@@ -125,13 +153,30 @@ public partial class MainViewModel : ICloneRunObserver
     partial void OnShowCloneOnStartChanged(bool value) => SaveCloneSettings();
     partial void OnIgnoreCloneRemoteWarningChanged(bool value) => SaveCloneSettings();
 
+    // 未连接时开关显示下次启动的偏好。
+    partial void OnMuteCloneOnStartChanged(bool value)
+    {
+        SaveCloneSettings();
+        if (!CloneConnected) SetProperty(ref cloneSoundOn, !value, nameof(CloneSoundOn));
+    }
+
+    partial void OnBlockCloneInputOnStartChanged(bool value)
+    {
+        SaveCloneSettings();
+        if (!CloneConnected) SetProperty(ref cloneInputOn, !value, nameof(CloneInputOn));
+    }
+
+    private CloneStartOptions CloneStartOptions() => new(ShowCloneOnStart, Muted: MuteCloneOnStart, BlockInput: BlockCloneInputOnStart);
+
     private void ApplyCloneSnapshot()
     {
         if (cloneController is null) return;
         var snapshot = cloneController.Snapshot;
         CloneActive = snapshot.IsActive || snapshot.State is CloneState.Connecting or CloneState.LaunchingWorker or CloneState.Ready or CloneState.Running or CloneState.Stopping;
         CloneConnected = snapshot.State is CloneState.Ready or CloneState.Running;
-        if (snapshot.State == CloneState.Error)
+        CloneConnecting = snapshot.State is CloneState.Connecting or CloneState.LaunchingWorker or CloneState.Stopping;
+        CloneFailed = snapshot.State == CloneState.Error;
+        if (CloneFailed)
         {
             CloneError = snapshot.Status;
             CloneStatus = "出错";
@@ -141,9 +186,17 @@ public partial class MainViewModel : ICloneRunObserver
             CloneStatus = snapshot.SessionId is { } session && CloneConnected ? $"{snapshot.Status} · Session {session}" : snapshot.Status;
             if (snapshot.State != CloneState.Idle) CloneError = "";
         }
+        // 会话中在宿主工具栏上的切换同样记为下次启动的偏好；只跟随会话内的变化，
+        // 不让启动初期尚未回显的默认值覆盖偏好。
+        if (CloneConnected && lastConnectedSnapshot is { } previous)
+        {
+            if (snapshot.MuteRequested != previous.MuteRequested) MuteCloneOnStart = snapshot.MuteRequested;
+            if (snapshot.InputBlocked != previous.InputBlocked) BlockCloneInputOnStart = snapshot.InputBlocked;
+        }
+        lastConnectedSnapshot = CloneConnected ? snapshot : null;
         SetProperty(ref cloneWindowVisible, snapshot.WindowVisible, nameof(CloneWindowVisible));
-        SetProperty(ref cloneMuted, snapshot.Muted, nameof(CloneMuted));
-        SetProperty(ref cloneInputBlocked, snapshot.InputBlocked, nameof(CloneInputBlocked));
+        SetProperty(ref cloneSoundOn, CloneConnected ? !snapshot.Muted : !MuteCloneOnStart, nameof(CloneSoundOn));
+        SetProperty(ref cloneInputOn, CloneConnected ? !snapshot.InputBlocked : !BlockCloneInputOnStart, nameof(CloneInputOn));
     }
 
     /// <summary>进入页面时读取一次环境，之后由兼容性检查按钮刷新。</summary>
@@ -151,6 +204,8 @@ public partial class MainViewModel : ICloneRunObserver
     {
         if (cloneCheckedOnce) return;
         cloneCheckedOnce = true;
+        SetProperty(ref cloneSoundOn, !MuteCloneOnStart, nameof(CloneSoundOn));
+        SetProperty(ref cloneInputOn, !BlockCloneInputOnStart, nameof(CloneInputOn));
         CheckCloneCommand.Execute(null);
     }
 
@@ -164,10 +219,10 @@ public partial class MainViewModel : ICloneRunObserver
     [RelayCommand]
     private async Task CheckCloneAsync()
     {
-        var system = CloneSystem;
         var owned = cloneController?.Snapshot.SessionId;
         try
         {
+            var system = CloneSystem;
             var result = await Task.Run(() => system.CheckCompatibility(owned));
             CloneChecks.Clear();
             foreach (var item in result.Items)
@@ -179,9 +234,25 @@ public partial class MainViewModel : ICloneRunObserver
         catch (Exception exception) { CloneError = exception.Message; }
     }
 
-    private bool CanStartClone() => CloneIdle;
+    private static string? RemoteControlRisk(CloneCompatibility compatibility) =>
+        compatibility.Items.FirstOrDefault(item => item.Kind == CloneCheckKind.RemoteControl && item.Status != CloneCheckStatus.Passed)?.Detail;
 
-    [RelayCommand(CanExecute = nameof(CanStartClone))]
+    private bool CanToggleClone() => CloneActive ? !cloneStopping : !CloneBusy;
+
+    // 允许并发执行：连接期间再次点击即取消启动，控制器随之注销本次会话。
+    [RelayCommand(CanExecute = nameof(CanToggleClone), AllowConcurrentExecutions = true)]
+    private Task ToggleCloneAsync()
+    {
+        if (!CloneActive) return StartCloneAsync();
+        if (cloneStartCancellation is { } starting)
+        {
+            starting.Cancel();
+            return Task.CompletedTask;
+        }
+        AskClone("这会停止分身任务并关闭分身桌面中的所有程序。", "停止并注销", true, () => _ = LogoffCloneAsync());
+        return Task.CompletedTask;
+    }
+
     private async Task StartCloneAsync()
     {
         CancelCloneConfirmation();
@@ -189,36 +260,35 @@ public partial class MainViewModel : ICloneRunObserver
         try
         {
             var compatibility = await Task.Run(() => CloneSystem.CheckCompatibility(null));
-            var warnings = compatibility.Items.Where(item => item is { Name: "远程控制软件" }).Select(item => item.Detail).ToArray();
-            if (compatibility.Supported && warnings.Length > 0 && !IgnoreCloneRemoteWarning && !cloneRiskAccepted)
+            if (compatibility.Supported && RemoteControlRisk(compatibility) is { } risk && !IgnoreCloneRemoteWarning && !cloneRiskAccepted)
             {
-                AskClone(warnings[0], "继续启动", false, () =>
+                AskClone(risk, "继续启动", false, () =>
                 {
                     cloneRiskAccepted = true;
-                    StartCloneCommand.Execute(null);
+                    ToggleCloneCommand.Execute(null);
                 });
                 return;
             }
-            await Clone.StartAsync(new(ShowCloneOnStart), CancellationToken.None);
+            using var cancellation = cloneStartCancellation = new();
+            await Clone.StartAsync(CloneStartOptions(), cancellation.Token);
         }
+        catch (OperationCanceledException) when (cloneStartCancellation?.IsCancellationRequested == true) { }
         catch (Exception exception) { CloneError = exception.Message; }
         finally
         {
+            cloneStartCancellation = null;
             CloneBusy = false;
             ApplyCloneSnapshot();
             await CheckCloneAsync();
         }
     }
 
-    private bool CanStopClone() => CloneActive;
-
-    [RelayCommand(CanExecute = nameof(CanStopClone))]
-    private void StopClone() => AskClone("这会停止分身任务并关闭分身桌面中的所有程序。", "停止并注销", true, () => _ = LogoffCloneAsync());
-
     private async Task LogoffCloneAsync()
     {
         Stop();
         CloneBusy = true;
+        cloneStopping = true;
+        ToggleCloneCommand.NotifyCanExecuteChanged();
         try
         {
             if (!await Clone.ShutdownAsync(CloneLogoffTimeout) && CloneError.Length == 0) CloneError = "Windows 尚未确认 Child Session 已注销，请重试";
@@ -226,15 +296,17 @@ public partial class MainViewModel : ICloneRunObserver
         catch (Exception exception) { CloneError = exception.Message; }
         finally
         {
+            cloneStopping = false;
             CloneBusy = false;
             ApplyCloneSnapshot();
+            ToggleCloneCommand.NotifyCanExecuteChanged();
             await CheckCloneAsync();
         }
     }
 
     [RelayCommand]
     private void EnableCloneRemoteDesktop() => AskClone(
-        "这会开启 Windows 远程桌面及其防火墙例外，允许符合 Windows 权限规则的设备通过网络请求远程连接。", "开启远程桌面", false, () => _ = EnableRemoteDesktopAsync());
+        "这会开启 Windows 远程桌面，允许符合 Windows 权限规则的设备通过网络请求远程连接。", "开启远程桌面", false, () => _ = EnableRemoteDesktopAsync());
 
     private async Task EnableRemoteDesktopAsync()
     {
@@ -290,37 +362,36 @@ public partial class MainViewModel : ICloneRunObserver
     private async Task RunInCloneAsync(CloneTaskRequest request)
     {
         var clone = Clone;
-        var show = ShowCloneOnStart;
+        var start = CloneStartOptions();
         if (!clone.Snapshot.IsActive && !IgnoreCloneRemoteWarning && !cloneRiskAccepted)
         {
             var compatibility = await Task.Run(() => CloneSystem.CheckCompatibility(null));
-            if (compatibility.Items.FirstOrDefault(item => item is { Name: "远程控制软件" }) is { } risk)
+            if (RemoteControlRisk(compatibility) is { } risk)
             {
-                Error = $"{risk.Detail}。请先在桌面分身页确认后启动";
+                Error = $"{risk}。请先在桌面分身页确认后启动";
                 return;
             }
         }
         RequestMonitor();
+        var observer = new LimbusCloneObserver(Publish, OnCloneFrame, OnCloneMirrorQueue, LogClone);
         await RunAsync(async token =>
         {
             try
             {
-                await clone.StartAsync(new(show), token);
-                return await clone.RunAsync(request.Save(), this, token);
+                await clone.StartAsync(start, token);
+                return LimbusClone.FromClone(await clone.RunAsync((request with { GameExecutable = GameExecutable() }).Save(), observer, token));
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { return new(RunOutcome.Cancelled, "已停止", 0, 0); }
         }, request.Kind);
     }
 
-    void ICloneRunObserver.OnEvent(RunEvent item) => Publish(item);
-
-    void ICloneRunObserver.OnFrame(long id, byte[] jpeg)
+    private void OnCloneFrame(long id, byte[] jpeg)
     {
         try { UpdatePreview(FramePreview.Decode(id, jpeg)); }
         catch (InvalidDataException exception) { LogClone(exception.Message); }
     }
 
-    void ICloneRunObserver.OnMirrorQueue(string path)
+    private void OnCloneMirrorQueue(string path)
     {
         try
         {

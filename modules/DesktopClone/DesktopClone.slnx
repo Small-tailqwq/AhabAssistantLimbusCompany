@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DesktopClone/DesktopClone.csproj" />
+    <Project Path="src/DesktopClone.Windows/DesktopClone.Windows.csproj" />
+    <Project Path="src/DesktopClone.Host/DesktopClone.Host.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DesktopClone.Tests/DesktopClone.Tests.csproj" />
+  </Folder>
+</Solution>

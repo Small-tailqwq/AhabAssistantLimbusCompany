@@ -1,30 +1,31 @@
 using System.Diagnostics;
 using System.Globalization;
-using System.Text.Json;
-using AALC.Runtime.Mail;
 
-namespace AALC.Runtime.DesktopClone;
+namespace DesktopClone;
 
 /// <summary>
 /// 主程序一侧的分身生命周期：启动 RDP 宿主、确认 Child Session 归属、把任务交给分身内进程，
 /// 停止时依次停任务、退进程、注销会话。状态只在 <c>gate</c> 内改变，事件在锁外发出。
 /// </summary>
-public sealed class DesktopCloneController : IDisposable
+public sealed class CloneController : IDisposable
 {
-    private const int DesktopWidth = 1920;
-    private const int DesktopHeight = 1080;
-    private readonly object gate = new();
+    private readonly Lock gate = new();
     private readonly ICloneSystem system;
     private readonly ICloneTransport transport;
+    private readonly CloneControllerOptions options;
     private readonly CloneTimings timings;
     private readonly Action<string> log;
     private readonly SemaphoreSlim shutdownLock = new(1, 1);
     private CloneState state;
     private string status = "";
     private int? sessionId;
+    // 宿主上报、尚未确认归属的会话；连接超时清理时按本程序所有处理。
+    private int? candidateSessionId;
     private ICloneConnection? host;
     private ICloneConnection? worker;
     private ICloneHostProcess? hostProcess;
+    private IDisposable? lifecycle;
+    private CloneStartOptions startOptions = new();
     private TaskCompletionSource? ready;
     private TaskCompletionSource loggedOff = NewSignal();
     private TaskCompletionSource workerGone = NewSignal();
@@ -33,9 +34,13 @@ public sealed class DesktopCloneController : IDisposable
     private Task launchingWorker = Task.CompletedTask;
     private ActiveRun? run;
     private bool expectedShutdown;
+    // 会话已释放、只差宿主退出；宿主退出后回到空闲并释放生命周期锁。
+    private bool awaitingHost;
+    // 失败清理期间保存原因，清理结束后作为错误状态显示；不为空时拒绝新的启动。
     private string? failure;
     private bool windowVisible;
     private bool muted;
+    private bool muteRequested;
     private bool inputBlocked;
     private Timer? connectionTimer;
     private Timer? autorunTimer;
@@ -45,16 +50,17 @@ public sealed class DesktopCloneController : IDisposable
     private sealed class ActiveRun(ICloneRunObserver observer)
     {
         public ICloneRunObserver Observer { get; } = observer;
-        public TaskCompletionSource<RunResult> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<CloneRunResult> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    public DesktopCloneController(ICloneSystem system, ICloneTransport transport, Action<string> log, CloneTimings? timings = null)
+    public CloneController(ICloneSystem system, ICloneTransport transport, Action<string> log, CloneControllerOptions? options = null)
     {
         this.system = system;
         this.transport = transport;
         this.log = log;
-        this.timings = timings ?? new();
-        RestoreAutorunsQuietly();
+        this.options = options ?? new();
+        timings = this.options.Timings;
+        RecoverAutoruns();
     }
 
     public event Action? Changed;
@@ -63,7 +69,11 @@ public sealed class DesktopCloneController : IDisposable
     {
         get
         {
-            lock (gate) return new(state, status, sessionId, IsActive, windowVisible && IsActive, muted, inputBlocked);
+            lock (gate)
+            {
+                var active = IsActive;
+                return new(state, status, sessionId, active, windowVisible && active, muted && active, inputBlocked && active, muteRequested && active);
+            }
         }
     }
 
@@ -81,10 +91,25 @@ public sealed class DesktopCloneController : IDisposable
 
     private void Notify() => Changed?.Invoke();
 
-    /// <summary>启动分身并等到分身内进程就绪；取消时注销本次创建的会话。</summary>
-    public async Task StartAsync(CloneStartOptions options, CancellationToken cancellationToken)
+    /// <summary>崩溃遗留的自启动抑制由下一次启动恢复；另一个程序正持有分身时不动它的抑制。</summary>
+    private void RecoverAutoruns()
+    {
+        IDisposable? held;
+        try { held = system.TryAcquireLifecycle(); }
+        catch (Exception exception)
+        {
+            log($"检查分身生命周期锁失败：{exception.Message}");
+            return;
+        }
+        if (held is null) return;
+        using (held) RestoreAutorunsQuietly();
+    }
+
+    /// <summary>启动分身并等到分身内进程就绪。发起者取消时注销本次创建的会话；加入已有启动的调用方取消只放弃等待。</summary>
+    public async Task StartAsync(CloneStartOptions start, CancellationToken cancellationToken)
     {
         Task waiting;
+        var creator = false;
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
@@ -94,18 +119,24 @@ public sealed class DesktopCloneController : IDisposable
                 case CloneState.Stopping: throw new CloneException("桌面分身正在停止，请等待注销完成后重试");
                 case CloneState.Connecting or CloneState.LaunchingWorker: waiting = ready!.Task; break;
                 default:
+                    if (failure is not null) throw new CloneException("桌面分身正在清理上一次失败，请稍候重试");
                     if (IsActive) throw new CloneException("桌面分身仍有残留会话，请先停止并注销");
+                    lifecycle ??= system.TryAcquireLifecycle() ?? throw new CloneException("另一个程序正在使用桌面分身");
+                    creator = true;
+                    startup.Dispose();
                     startup = new();
                     ready = NewSignal();
                     loggedOff = NewSignal();
                     workerGone = NewSignal();
                     expectedShutdown = false;
-                    muted = inputBlocked = false;
-                    windowVisible = options.ShowWindow;
+                    candidateSessionId = null;
+                    muted = muteRequested = inputBlocked = false;
+                    startOptions = start;
+                    windowVisible = start.ShowWindow;
                     SetState(CloneState.Connecting, "正在创建 Windows Child Session");
                     connectionTimer = new(_ => OnConnectionTimeout(), null, timings.Connection, Timeout.InfiniteTimeSpan);
                     var token = startup.Token;
-                    launchingHost = Task.Run(() => LaunchHost(options, token), CancellationToken.None);
+                    launchingHost = Task.Run(() => LaunchHost(start, token), CancellationToken.None);
                     _ = launchingHost.ContinueWith(_ => Notify(), TaskScheduler.Default);
                     waiting = ready.Task;
                     break;
@@ -115,18 +146,18 @@ public sealed class DesktopCloneController : IDisposable
         try { await waiting.WaitAsync(cancellationToken); }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            await ShutdownAsync(TimeSpan.FromSeconds(5));
+            if (creator) await ShutdownAsync(timings.Cleanup);
             throw;
         }
     }
 
-    private void LaunchHost(CloneStartOptions options, CancellationToken token)
+    private void LaunchHost(CloneStartOptions start, CancellationToken token)
     {
         var process = default(ICloneHostProcess);
         try
         {
             token.ThrowIfCancellationRequested();
-            if (options.EnableRemoteDesktop) system.EnableRemoteDesktop(token);
+            if (start.EnableRemoteDesktop) system.EnableRemoteDesktop(token);
             var compatibility = system.CheckCompatibility(null);
             if (!compatibility.Supported)
                 throw new CloneException(string.Join("；", compatibility.Items.Where(item => item.Status == CloneCheckStatus.Failed).Select(item => item.Detail)));
@@ -144,7 +175,7 @@ public sealed class DesktopCloneController : IDisposable
                 system.EnableChildSessions();
                 throw new CloneException("Windows Child Session 已成功启用。请注销 Windows 并重新登录一次，使免凭据登录生效；重新登录后无需再次设置。");
             }
-            if (options.SuppressAutoruns)
+            if (start.SuppressAutoruns)
             {
                 try { foreach (var task in system.SuppressAutoruns()) log($"未能禁用登录任务：{task}"); }
                 catch (Exception exception)
@@ -154,35 +185,60 @@ public sealed class DesktopCloneController : IDisposable
                 }
             }
             token.ThrowIfCancellationRequested();
-            process = system.StartHost(new(transport.PipeName, DesktopWidth, DesktopHeight, system.RdpPort, options.ShowWindow));
-            lock (gate) hostProcess = process;
+            process = system.StartHost(new(transport.PipeName, options.DesktopWidth, options.DesktopHeight, system.RdpPort, start.ShowWindow));
+            bool orphaned;
+            lock (gate)
+            {
+                // 停止流程已经结束时没有人会再回收这个宿主。
+                orphaned = token.IsCancellationRequested && state is CloneState.Idle or CloneState.Error;
+                if (!orphaned) hostProcess = process;
+            }
+            if (orphaned)
+            {
+                process.Terminate();
+                process.Dispose();
+                RestoreAutorunsQuietly();
+                return;
+            }
             _ = MonitorHostAsync(process);
-            token.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            // 取消发生在启动宿主之后时，宿主已登记，由停止流程按归属注销。
             if (process is null) RestoreAutorunsQuietly();
         }
         catch (Exception exception)
         {
             RestoreAutorunsQuietly();
-            Fail(exception is CloneException ? exception.Message : $"启动桌面分身失败：{exception.Message}");
+            if (!token.IsCancellationRequested) Fail(exception is CloneException ? exception.Message : $"启动桌面分身失败：{exception.Message}");
         }
     }
 
     private async Task MonitorHostAsync(ICloneHostProcess process)
     {
         await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-        process.Dispose();
+        var exitCode = process.ExitCode;
         bool unexpected;
+        IDisposable? released = null;
         lock (gate)
         {
-            if (hostProcess != process) return;
-            hostProcess = null;
-            unexpected = !expectedShutdown && state is not (CloneState.Idle or CloneState.Error);
+            var current = hostProcess == process;
+            if (current)
+            {
+                hostProcess = null;
+                if (host?.PeerProcessId == process.Id) host = null;
+            }
+            unexpected = current && !expectedShutdown && state is not (CloneState.Idle or CloneState.Error);
+            if (current && awaitingHost && !IsActive)
+            {
+                awaitingHost = false;
+                SetState(CloneState.Idle, "桌面分身已停止");
+                released = lifecycle;
+                lifecycle = null;
+            }
         }
-        if (unexpected) FailAndCleanup($"RDP 宿主意外退出（exit={process.ExitCode}），详情见 {system.HostCrashLogPath}");
+        released?.Dispose();
+        process.Dispose();
+        if (unexpected) FailAndCleanup($"RDP 宿主意外退出（exit={exitCode}），详情见 {system.HostCrashLogPath}");
         Notify();
     }
 
@@ -192,7 +248,7 @@ public sealed class DesktopCloneController : IDisposable
         {
             if (state is not (CloneState.Connecting or CloneState.LaunchingWorker)) return;
         }
-        FailAndCleanup($"桌面分身在 {timings.Connection.TotalSeconds:0} 秒内未完成登录，已清理 Child Session。若出现凭据窗口，请注销 Windows 后重新登录再试");
+        FailAndCleanup($"桌面分身在 {timings.Connection.TotalSeconds:0} 秒内未完成登录。若出现凭据窗口，请注销 Windows 后重新登录再试");
     }
 
     private void Fail(string message)
@@ -210,7 +266,7 @@ public sealed class DesktopCloneController : IDisposable
             ready = null;
         }
         starting?.TrySetException(new CloneException(message));
-        active?.Result.TrySetResult(new(RunOutcome.Failed, message, 0, 0));
+        active?.Result.TrySetResult(new(CloneRunOutcome.Failed, message));
         Notify();
     }
 
@@ -218,27 +274,29 @@ public sealed class DesktopCloneController : IDisposable
     {
         lock (gate)
         {
-            if (state is CloneState.Idle or CloneState.Stopping) return;
+            if (state is CloneState.Idle or CloneState.Stopping || failure is not null) return;
             if (state == CloneState.Error && startup.IsCancellationRequested) return;
             startup.Cancel();
             failure = message;
         }
         Fail(message);
-        _ = Task.Run(() => ShutdownAsync(TimeSpan.FromSeconds(5)));
+        _ = Task.Run(() => ShutdownAsync(timings.Cleanup)).ContinueWith(task => log($"失败清理异常：{task.Exception}"),
+            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
     }
 
     /// <summary>把任务交给分身内进程。取消只发送停止请求，由分身内进程协作结束并回报结果。</summary>
-    public async Task<RunResult> RunAsync(string requestPath, ICloneRunObserver observer, CancellationToken cancellationToken)
+    /// <param name="request">交给分身内进程的应用数据，模块不解释。</param>
+    public async Task<CloneRunResult> RunAsync(string request, ICloneRunObserver observer, CancellationToken cancellationToken)
     {
         ActiveRun active;
         ICloneConnection connection;
-        int? child;
+        int child;
         lock (gate)
         {
-            if (state != CloneState.Ready || worker is null) throw new CloneException("桌面分身尚未就绪");
-            child = sessionId;
+            if (state != CloneState.Ready || worker is null || sessionId is null) throw new CloneException("桌面分身尚未就绪");
+            child = sessionId.Value;
         }
-        if (system.FindGameConflict(child) is { } conflict) throw new CloneException(conflict);
+        if (options.BeforeRun is { } before) await before(child, cancellationToken);
         lock (gate)
         {
             if (state != CloneState.Ready || worker is null) throw new CloneException("桌面分身尚未就绪");
@@ -247,19 +305,32 @@ public sealed class DesktopCloneController : IDisposable
             SetState(CloneState.Running, "分身任务运行中");
         }
         Notify();
-        try { await connection.SendAsync(timings.Send, "run", CloneProtocol.Encode(requestPath)); }
+        try { await connection.SendAsync(timings.Send, "run", CloneProtocol.Encode(request)); }
         catch (Exception exception) when (exception is IOException or OperationCanceledException or ObjectDisposedException)
         {
             FailAndCleanup($"发送分身任务失败：{exception.Message}");
-            return await active.Result.Task;
+            return await WaitForResultAsync(active, timings.Cleanup + timings.RunStop);
         }
         await using var registration = cancellationToken.Register(() => _ = RequestStopAsync(connection));
         var cancelled = Task.Delay(Timeout.Infinite, cancellationToken);
         if (await Task.WhenAny(active.Result.Task, cancelled) == active.Result.Task) return await active.Result.Task;
         // 窗口关闭、用户再次操作都不能被一个不回应的分身卡住；状态保持运行中，确认前不接受新任务。
-        var stopped = await Task.WhenAny(active.Result.Task, Task.Delay(timings.RunStop));
-        return stopped == active.Result.Task ? await active.Result.Task
-            : new(RunOutcome.Failed, "分身任务未确认停止，请停止并注销分身", 0, 0);
+        var result = await WaitForResultAsync(active, timings.RunStop);
+        if (result.Outcome == CloneRunOutcome.Failed && !active.Result.Task.IsCompleted)
+        {
+            lock (gate)
+            {
+                if (run == active && state == CloneState.Running) SetState(CloneState.Running, result.Reason);
+            }
+            Notify();
+        }
+        return result;
+    }
+
+    private static async Task<CloneRunResult> WaitForResultAsync(ActiveRun active, TimeSpan timeout)
+    {
+        try { return await active.Result.Task.WaitAsync(timeout); }
+        catch (TimeoutException) { return new(CloneRunOutcome.Failed, "分身任务未确认停止，请停止并注销分身"); }
     }
 
     private async Task RequestStopAsync(ICloneConnection connection)
@@ -284,7 +355,12 @@ public sealed class DesktopCloneController : IDisposable
     {
         ICloneConnection? connection;
         lock (gate) connection = host;
-        if (connection is null) return;
+        if (connection is null)
+        {
+            // 开关已经乐观切换，通知界面按快照回滚。
+            Notify();
+            return;
+        }
         _ = SendQuietlyAsync(connection, parts);
     }
 
@@ -294,6 +370,7 @@ public sealed class DesktopCloneController : IDisposable
         catch (Exception exception) when (exception is IOException or OperationCanceledException or ObjectDisposedException)
         {
             log($"发送 {parts[0]} 失败：{exception.Message}");
+            Notify();
         }
     }
 
@@ -318,13 +395,15 @@ public sealed class DesktopCloneController : IDisposable
                 if (state == CloneState.Idle && !IsActive) return true;
                 connectionTimer?.Dispose();
                 connectionTimer = null;
+                autorunTimer?.Dispose();
+                autorunTimer = null;
                 expectedShutdown = true;
                 active = run;
                 starting = ready;
                 ready = null;
-                SetState(CloneState.Stopping, "正在停止分身任务并注销");
+                SetState(CloneState.Stopping, failure ?? "正在停止分身任务并注销");
             }
-            starting?.TrySetCanceled();
+            starting?.TrySetException(new CloneException("桌面分身已停止"));
             Notify();
             await WaitQuietlyAsync(launchingHost, Remaining(timings.WorkerExit));
             RestoreAutorunsQuietly();
@@ -349,7 +428,28 @@ public sealed class DesktopCloneController : IDisposable
             await WaitForLogoffAsync(Remaining);
             return await FinishAsync(active, Remaining);
         }
+        catch (Exception exception)
+        {
+            log($"停止分身失败：{exception}");
+            lock (gate)
+            {
+                SetState(CloneState.Error, $"停止分身失败：{exception.Message}");
+                expectedShutdown = false;
+            }
+            Notify();
+            return false;
+        }
         finally { shutdownLock.Release(); }
+    }
+
+    private ChildSessionProbe? TryProbe()
+    {
+        try { return system.ProbeChildSession(); }
+        catch (Exception exception)
+        {
+            log($"查询 Child Session 失败：{exception.Message}");
+            return null;
+        }
     }
 
     private async Task WaitForLogoffAsync(Func<TimeSpan?, TimeSpan> remaining)
@@ -357,17 +457,17 @@ public sealed class DesktopCloneController : IDisposable
         var failureLogged = false;
         while (true)
         {
-            var probe = system.ProbeChildSession();
+            var probe = TryProbe();
             int? owned;
             bool hostAlive;
-            lock (gate) { owned = sessionId; hostAlive = hostProcess is not null; }
-            if (probe.Id is null || probe.Stale || (owned is null && !hostAlive)) return;
-            if (probe.Id == owned)
+            lock (gate) { owned = sessionId ?? candidateSessionId; hostAlive = hostProcess is not null; }
+            if (probe is { Id: null } or { Stale: true } || (probe is not null && owned is null && !hostAlive)) return;
+            if (probe?.Id is { } id && id == owned)
             {
-                try { system.LogoffChildSession(probe.Id.Value); }
+                try { system.LogoffChildSession(id); }
                 catch (Exception exception)
                 {
-                    if (!failureLogged) log($"注销 Child Session {probe.Id} 失败：{exception.Message}");
+                    if (!failureLogged) log($"注销 Child Session {id} 失败：{exception.Message}");
                     failureLogged = true;
                 }
             }
@@ -377,47 +477,68 @@ public sealed class DesktopCloneController : IDisposable
         }
     }
 
+    /// <summary>会话是否释放与宿主是否退出分开判定：前者清会话字段，后者清宿主字段，两者都完成才回到空闲。</summary>
     private async Task<bool> FinishAsync(ActiveRun? active, Func<TimeSpan?, TimeSpan> remaining)
     {
-        var probe = system.ProbeChildSession();
+        var probe = TryProbe();
         ICloneHostProcess? process;
         int? owned;
-        lock (gate) { process = hostProcess; owned = sessionId; }
+        lock (gate) { process = hostProcess; owned = sessionId ?? candidateSessionId; }
         // 启动前已确认没有其他会话，这里仍有会话而本程序没有持有任何部分时，它不属于本程序。
         var foreign = owned is null && process is null;
-        var stale = probe.Stale && !foreign;
-        var released = probe.Id is null || foreign || stale;
-        if (process is not null && released)
+        var stale = probe is { Stale: true } && !foreign;
+        var sessionGone = probe is not null && (probe.Id is null || foreign || stale);
+        var hostGone = process is null;
+        if (process is not null && sessionGone)
         {
             await WaitQuietlyAsync(process.WaitForExitAsync(CancellationToken.None), remaining(timings.WorkerExit));
             if (!process.HasExited)
             {
                 process.Terminate();
-                await WaitQuietlyAsync(process.WaitForExitAsync(CancellationToken.None), remaining(timings.WorkerExit));
+                await WaitQuietlyAsync(process.WaitForExitAsync(CancellationToken.None), timings.HostTerminate);
             }
-            released = process.HasExited;
+            hostGone = process.HasExited;
         }
-        var stopped = released && !stale && launchingHost.IsCompleted && launchingWorker.IsCompleted;
+        var launching = !launchingHost.IsCompleted || !launchingWorker.IsCompleted;
+        var stopped = sessionGone && hostGone && !stale && !launching;
+        IDisposable? released = null;
         lock (gate)
         {
-            if (released)
+            if (sessionGone)
             {
-                host = null;
                 worker = null;
-                hostProcess = null;
                 sessionId = null;
+                candidateSessionId = null;
                 run = null;
                 ready = null;
                 windowVisible = false;
+                muted = muteRequested = inputBlocked = false;
             }
-            if (stopped && failure is not null) SetState(CloneState.Error, failure);
-            else if (stopped) SetState(CloneState.Idle, "桌面分身已停止");
-            else if (stale) SetState(CloneState.Error, $"Child Session {probe.Id} 已失效，系统无法清除，请注销 Windows 后重试");
-            else if (state != CloneState.Error) SetState(CloneState.Error, "Windows 尚未确认 Child Session 已注销");
+            if (hostGone && hostProcess == process)
+            {
+                host = null;
+                hostProcess = null;
+            }
+            string? problem = null;
+            if (stale) problem = $"Child Session {probe!.Id} 已失效，系统无法清除，请注销 Windows 后重试";
+            else if (probe is null) problem = "无法查询 Child Session 状态，请稍后再次停止";
+            else if (!sessionGone) problem = "Windows 尚未确认 Child Session 已注销，请再次停止";
+            else if (!hostGone) problem = "RDP 宿主未退出，请再次停止";
+            else if (launching) problem = "启动步骤仍在进行，请稍后再次停止";
+            if (stopped)
+            {
+                if (failure is not null) SetState(CloneState.Error, failure);
+                else SetState(CloneState.Idle, "桌面分身已停止");
+                released = lifecycle;
+                lifecycle = null;
+            }
+            else SetState(CloneState.Error, failure is null ? problem! : $"{problem}。最初的错误：{failure}");
+            awaitingHost = !stopped && failure is null && sessionGone && !hostGone && !stale && !launching;
             expectedShutdown = false;
             failure = null;
         }
-        if (released) active?.Result.TrySetResult(new(RunOutcome.Cancelled, "桌面分身已注销", 0, 0));
+        released?.Dispose();
+        active?.Result.TrySetResult(sessionGone ? new(CloneRunOutcome.Cancelled, "桌面分身已注销") : new(CloneRunOutcome.Failed, "桌面分身未确认注销"));
         Notify();
         return stopped;
     }
@@ -450,18 +571,26 @@ public sealed class DesktopCloneController : IDisposable
         }
     }
 
+    /// <summary>单条消息处理失败只记日志，不拆掉整个分身。</summary>
     private void OnMessage(ICloneConnection connection, string[] message)
     {
-        if (connection.Role is null) HandleHello(connection, message);
-        else if (connection.Role == CloneProtocol.HostRole)
+        try
         {
-            lock (gate) { if (connection != host) return; }
-            HandleHost(message);
+            if (connection.Role is null) HandleHello(connection, message);
+            else if (connection.Role == CloneProtocol.HostRole)
+            {
+                lock (gate) { if (connection != host) return; }
+                HandleHost(message);
+            }
+            else if (connection.Role == CloneProtocol.WorkerRole)
+            {
+                lock (gate) { if (connection != worker) return; }
+                HandleWorker(message);
+            }
         }
-        else if (connection.Role == CloneProtocol.WorkerRole)
+        catch (Exception exception)
         {
-            lock (gate) { if (connection != worker) return; }
-            HandleWorker(message);
+            log($"处理 {connection.Role ?? "未认证"} 消息 {message[0]} 失败：{exception}");
         }
     }
 
@@ -469,7 +598,7 @@ public sealed class DesktopCloneController : IDisposable
     {
         if (message is not ["hello", var role, CloneProtocol.Version])
         {
-            log($"拒绝管道 hello（协议不匹配）：pid={connection.PeerProcessId}");
+            log($"拒绝管道 hello（协议不匹配）：pid={connection.PeerProcessId} message={string.Join(' ', message.Take(3))}");
             connection.Close();
             return;
         }
@@ -477,13 +606,14 @@ public sealed class DesktopCloneController : IDisposable
         var accepted = false;
         lock (gate)
         {
-            if (role == CloneProtocol.HostRole && connection.PeerSessionId == transport.CurrentSessionId)
+            if (role == CloneProtocol.HostRole && state == CloneState.Connecting && connection.PeerSessionId == transport.CurrentSessionId
+                && (hostProcess is null || hostProcess.Id == connection.PeerProcessId))
             {
                 previous = host;
                 host = connection;
                 accepted = true;
             }
-            else if (role == CloneProtocol.WorkerRole && sessionId is { } child && connection.PeerSessionId == child)
+            else if (role == CloneProtocol.WorkerRole && state == CloneState.LaunchingWorker && sessionId is { } child && connection.PeerSessionId == child)
             {
                 previous = worker;
                 worker = connection;
@@ -509,6 +639,9 @@ public sealed class DesktopCloneController : IDisposable
         }
     }
 
+    private static int? ParseSession(string value) =>
+        int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : null;
+
     private void HandleHost(string[] message)
     {
         switch (message)
@@ -519,15 +652,23 @@ public sealed class DesktopCloneController : IDisposable
             case ["rdp-connected", var reported]: OnRdpConnected(reported); break;
             case ["shown"]: SetVisible(true); break;
             case ["hidden"]: SetVisible(false); break;
-            case ["tool-state", var tool and ("mute" or "input"), var value and ("0" or "1")]:
+            case ["tool-state", var tool and ("mute" or "input"), var requested and ("0" or "1"), var effective and ("0" or "1")]:
                 lock (gate)
                 {
-                    if (tool == "mute") muted = value == "1";
-                    else inputBlocked = value == "1";
+                    if (tool == "mute")
+                    {
+                        muteRequested = requested == "1";
+                        muted = effective == "1";
+                    }
+                    else inputBlocked = effective == "1";
                 }
                 Notify();
                 break;
             case ["logged-off"]: loggedOff.TrySetResult(); break;
+            case ["rdp-diagnostic", "candidate-session-id", var value, ..]:
+                lock (gate) candidateSessionId = ParseSession(value) ?? candidateSessionId;
+                log($"host candidate-session-id={value}");
+                break;
             case ["rdp-diagnostic", var key, var value, ..]: log($"host {key}={value}"); break;
             case ["rdp-transport-connected"]:
                 lock (gate)
@@ -550,6 +691,7 @@ public sealed class DesktopCloneController : IDisposable
                 FailAndCleanup($"RDP 意外断开（reason={(message.Length > 1 ? message[1] : "unknown")}）");
                 break;
             case ["error", var text]: FailAndCleanup(CloneProtocol.Decode(text)); break;
+            default: log($"忽略未知宿主消息：{message[0]}"); break;
         }
     }
 
@@ -561,33 +703,34 @@ public sealed class DesktopCloneController : IDisposable
 
     private void OnRdpConnected(string reported)
     {
-        if (!int.TryParse(reported, NumberStyles.None, CultureInfo.InvariantCulture, out var id))
+        if (ParseSession(reported) is not { } id)
         {
             FailAndCleanup($"RDP 宿主上报了无效的 Child Session ID：{reported}");
             return;
         }
-        var actual = system.ProbeChildSession();
+        var actual = TryProbe();
         ICloneConnection? hostConnection;
         bool stopping;
         lock (gate)
         {
             hostConnection = host;
             stopping = IsStopping;
-            if (stopping && actual.Id == id) sessionId = id;
+            if (stopping && actual?.Id == id) sessionId = id;
         }
         if (stopping)
         {
             if (hostConnection is not null) _ = SendQuietlyAsync(hostConnection, ["logoff"]);
             return;
         }
-        if (actual.Id != id)
+        if (actual?.Id != id)
         {
-            FailAndCleanup($"RDP 宿主上报了错误的 Child Session：reported={id}，actual={actual.Id}");
+            FailAndCleanup($"RDP 宿主上报了错误的 Child Session：reported={id}，actual={actual?.Id.ToString() ?? "查询失败"}");
             return;
         }
         lock (gate)
         {
             sessionId = id;
+            candidateSessionId = null;
             SetState(CloneState.LaunchingWorker, $"Child Session {id} 已连接，正在启动分身内进程");
             autorunTimer?.Dispose();
             autorunTimer = new(_ => RestoreAutorunsQuietly(), null, timings.AutorunRestore, Timeout.InfiniteTimeSpan);
@@ -617,54 +760,78 @@ public sealed class DesktopCloneController : IDisposable
             case ["ready", ..]: OnWorkerReady(); break;
             case ["audio-prime", var result, var detail]: log($"分身音频端点预热 {result}：{CloneProtocol.Decode(detail)}"); break;
             case ["event", var payload] when active is not null:
-                active.Observer.OnEvent(JsonSerializer.Deserialize<RunEvent>(CloneProtocol.Decode(payload))
-                    ?? throw new InvalidDataException("分身运行事件为空"));
+                if (CloneProtocol.TryDecode(payload, out var item)) Observe(() => active.Observer.OnEvent(item));
+                else log("丢弃无法解码的分身事件");
                 break;
             case ["frame", var id, var payload] when active is not null:
-                active.Observer.OnFrame(long.Parse(id, CultureInfo.InvariantCulture), Convert.FromBase64String(payload));
+                if (long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var frameId) && TryBase64(payload) is { } jpeg)
+                    Observe(() => active.Observer.OnFrame(frameId, jpeg));
+                else log("丢弃格式错误的分身预览帧");
                 break;
-            case ["mirror-queue", var path] when active is not null:
-                active.Observer.OnMirrorQueue(CloneProtocol.Decode(path));
+            case ["message", var kind, var payload] when active is not null:
+                if (CloneProtocol.TryDecode(payload, out var body)) Observe(() => active.Observer.OnMessage(kind, body));
+                else log($"丢弃无法解码的分身消息 {kind}");
                 break;
-            case ["result", var outcome, var reason, var observations, var elapsed]:
-                OnRunResult(active, new(Enum.Parse<RunOutcome>(outcome), CloneProtocol.Decode(reason),
-                    int.Parse(observations, CultureInfo.InvariantCulture), double.Parse(elapsed, CultureInfo.InvariantCulture)));
+            case ["result", var outcome, var reason, var payload]:
+                var parsed = Enum.TryParse<CloneRunOutcome>(outcome, out var value) && Enum.IsDefined(value);
+                if (!parsed) log($"分身任务结果格式错误：{outcome}");
+                OnRunResult(active, new(parsed ? value : CloneRunOutcome.Failed, CloneProtocol.Decode(reason), CloneProtocol.Decode(payload)));
                 break;
             case ["error", var text]:
                 if (IsStopping) log($"停止期间忽略分身内错误：{CloneProtocol.Decode(text)}");
                 else FailAndCleanup(CloneProtocol.Decode(text));
                 break;
+            case ["event" or "frame" or "message", ..]: break;
+            default: log($"忽略未知分身内消息：{message[0]}"); break;
         }
+    }
+
+    private static byte[]? TryBase64(string value)
+    {
+        try { return Convert.FromBase64String(value); }
+        catch (FormatException) { return null; }
+    }
+
+    private void Observe(Action callback)
+    {
+        try { callback(); }
+        catch (Exception exception) { log($"分身观察者处理失败：{exception}"); }
     }
 
     private void OnWorkerReady()
     {
-        TaskCompletionSource? starting = null;
+        TaskCompletionSource? starting;
+        CloneStartOptions start;
         lock (gate)
         {
             connectionTimer?.Dispose();
             connectionTimer = null;
-            if (IsStopping || state == CloneState.Error) { log("忽略迟到的分身就绪消息"); return; }
+            if (IsStopping || state != CloneState.LaunchingWorker) { log("忽略迟到的分身就绪消息"); return; }
             SetState(CloneState.Ready, "分身已就绪");
             starting = ready;
             ready = null;
+            start = startOptions;
         }
+        if (start.Muted) SetMuted(true);
+        if (start.BlockInput) SetInputBlocked(true);
         starting?.TrySetResult();
         Notify();
     }
 
-    private void OnRunResult(ActiveRun? active, RunResult result)
+    private void OnRunResult(ActiveRun? active, CloneRunResult result)
     {
         lock (gate)
         {
-            run = null;
+            if (run == active) run = null;
             if (state == CloneState.Running)
+            {
                 SetState(CloneState.Ready, result.Outcome switch
                 {
-                    RunOutcome.Completed => "分身任务已完成",
-                    RunOutcome.Cancelled => "分身任务已停止",
+                    CloneRunOutcome.Completed => "分身任务已完成",
+                    CloneRunOutcome.Cancelled => "分身任务已停止",
                     _ => $"分身任务已结束：{result.Reason}"
                 });
+            }
         }
         active?.Result.TrySetResult(result);
         Notify();
@@ -695,14 +862,18 @@ public sealed class DesktopCloneController : IDisposable
 
     public void Dispose()
     {
+        IDisposable? held;
         lock (gate)
         {
             if (disposed) return;
             disposed = true;
             connectionTimer?.Dispose();
             autorunTimer?.Dispose();
+            held = lifecycle;
+            lifecycle = null;
         }
-        RestoreAutorunsQuietly();
+        if (held is not null) RestoreAutorunsQuietly();
+        held?.Dispose();
         transport.Dispose();
     }
 }

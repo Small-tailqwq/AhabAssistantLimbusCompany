@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Windows 实现：Child Session、RDP 宿主进程、命名管道、跨会话启动、自启动抑制、会话对象桥接。 -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>14</LangVersion>
+    <RootNamespace>DesktopClone.Windows</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup><ProjectReference Include="../DesktopClone/DesktopClone.csproj" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="DesktopClone.Tests" /></ItemGroup>
+</Project>

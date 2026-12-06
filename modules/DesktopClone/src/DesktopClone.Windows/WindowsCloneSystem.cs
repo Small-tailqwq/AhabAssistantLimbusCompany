@@ -1,27 +1,44 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Net.Sockets;
-using System.Runtime.Versioning;
 using System.Security.Principal;
-using AALC.Platform.Windows.Tools;
-using AALC.Runtime;
-using AALC.Runtime.DesktopClone;
 using Microsoft.Win32;
 
-namespace AALC.Platform.Windows.DesktopClone;
+namespace DesktopClone.Windows;
+
+/// <param name="HostExecutable">DesktopClone.Host.exe 的完整路径。</param>
+/// <param name="WorkerCommand">分身内进程的启动命令；参数里须包含 <see cref="CloneGuest.Arguments"/>。</param>
+/// <param name="LogDirectory">宿主崩溃日志所在目录。</param>
+/// <param name="AppName">出现在提示文字和任务计划名里的程序名。</param>
+/// <param name="HostTitle">分身窗口标题。</param>
+/// <param name="HostIcon">分身窗口图标（.ico）；为空时用默认图标。</param>
+/// <param name="ExtraChecks">应用自己的环境检查，参数为当前持有的分身会话。</param>
+public sealed record WindowsCloneOptions(
+    string HostExecutable,
+    Func<CloneWorkerStart, (string Executable, string Arguments, string WorkingDirectory)> WorkerCommand,
+    string LogDirectory,
+    string AppName = "本程序",
+    string HostTitle = "桌面分身",
+    string? HostIcon = null,
+    Func<int?, IEnumerable<CloneCheckItem>>? ExtraChecks = null);
 
 /// <summary><see cref="ICloneSystem"/> 的 Windows 实现。</summary>
-public sealed class WindowsCloneSystem(string hostExecutable, Func<CloneWorkerStart, (string Executable, string Arguments, string WorkingDirectory)> workerCommand) : ICloneSystem
+public sealed class WindowsCloneSystem(WindowsCloneOptions options) : ICloneSystem
 {
     private const int DefaultRdpPort = 3389;
     private const string TerminalServerKey = @"SYSTEM\CurrentControlSet\Control\Terminal Server";
+    private const string TerminalServerPolicyKey = @"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services";
     private const string RdpKey = TerminalServerKey + @"\WinStations\RDP-Tcp";
-    // 能抢占活动桌面的交互式进程才算风险；常驻后台服务通常无法彻底退出，不提示。
-    private static readonly (string Process, string Label)[] RemoteControlProcesses =
+    private const string SetupMarker = ".child-sessions-enabled-logon";
+
+    /// <summary>
+    /// 能接入或抢占活动桌面的交互式远程控制进程。Child Session 会成为新的活动桌面，
+    /// 这些软件可能把远端画面切到分身。常驻后台服务通常无法彻底退出，不列入。
+    /// </summary>
+    public static IReadOnlyList<(string Process, string Label)> RemoteControlProcesses { get; } =
         [("ToDesk", "ToDesk"), ("GameViewer", "UU远程"), ("GameViewerServer", "UU远程"), ("MuMuRemoteBackend", "MuMu远程")];
 
-    private static string SetupMarkerPath => Path.Combine(CloneStateFiles.Directory, ".child-sessions-enabled-logon");
-    public string HostCrashLogPath => EvidencePaths.RequireExternalPath(Path.Combine(EvidencePaths.ResolveRoot(), "clone", "logs", "host-startup-error.txt"));
+    public string HostCrashLogPath => Path.Combine(options.LogDirectory, "host-startup-error.txt");
 
     public static bool IsElevated
     {
@@ -35,17 +52,17 @@ public sealed class WindowsCloneSystem(string hostExecutable, Func<CloneWorkerSt
     public CloneCompatibility CheckCompatibility(int? ownedSessionId)
     {
         var items = new List<CloneCheckItem>();
-        void Add(string name, CloneCheckStatus status, string detail) => items.Add(new(name, status, detail));
+        void Add(string name, CloneCheckStatus status, string detail, CloneCheckKind kind = CloneCheckKind.General) => items.Add(new(name, status, detail, kind));
         var elevated = IsElevated;
 
         var (edition, home) = WindowsEdition();
         Add("系统版本", home ? CloneCheckStatus.Failed : CloneCheckStatus.Passed, home ? $"{edition} 不支持 Child Session 远程连接" : edition);
         Add("管理员权限", elevated ? CloneCheckStatus.Passed : CloneCheckStatus.Failed,
-            elevated ? "已以管理员身份运行" : "需要以管理员身份运行 AAALC；普通权限连接会留下只能靠注销 Windows 清除的会话");
+            elevated ? "已以管理员身份运行" : $"需要以管理员身份运行{options.AppName}；普通权限连接会留下只能靠注销 Windows 清除的会话");
 
-        var rdpEnabled = IsRemoteDesktopEnabled();
+        var (rdpEnabled, policyManaged) = RemoteDesktopState();
         var port = RdpPort;
-        if (!rdpEnabled) Add("远程桌面", CloneCheckStatus.Failed, "Windows 远程桌面未开启");
+        if (!rdpEnabled) Add("远程桌面", CloneCheckStatus.Failed, policyManaged ? "Windows 远程桌面被组策略禁用" : "Windows 远程桌面未开启");
         else if (!IsListening(port)) Add("远程桌面", CloneCheckStatus.Failed, $"RDP 本机端口 {port} 未监听，请检查 Remote Desktop Services");
         else Add("远程桌面", CloneCheckStatus.Passed, $"已开启，端口 {port}");
 
@@ -65,19 +82,15 @@ public sealed class WindowsCloneSystem(string hostExecutable, Func<CloneWorkerSt
             Add("Child Session", CloneCheckStatus.Failed, $"Child Session API 不可用：{exception.Message}");
         }
 
-        Add("RDP 宿主", File.Exists(hostExecutable) ? CloneCheckStatus.Passed : CloneCheckStatus.Failed,
-            File.Exists(hostExecutable) ? Path.GetFileName(hostExecutable) : $"缺少 {hostExecutable}");
+        Add("RDP 宿主", File.Exists(options.HostExecutable) ? CloneCheckStatus.Passed : CloneCheckStatus.Failed,
+            File.Exists(options.HostExecutable) ? Path.GetFileName(options.HostExecutable) : $"缺少 {options.HostExecutable}");
 
-        var steam = SteamLocator.FindExecutable();
-        Add("Steam", steam is null ? CloneCheckStatus.Failed : CloneCheckStatus.Passed, steam ?? "未找到 steam.exe；分身内的游戏必须通过 Steam 完成账户验证");
-
-        var conflict = FindGameConflict(ownedSessionId);
-        Add("主桌面", conflict is null ? CloneCheckStatus.Passed : CloneCheckStatus.Failed, conflict ?? "游戏与 Steam 未在运行");
+        if (options.ExtraChecks is { } extra) items.AddRange(extra(ownedSessionId));
 
         var remote = RemoteControlProcesses.Where(item => IsRunning(item.Process)).Select(item => item.Label).Distinct().ToArray();
         if (remote.Length > 0)
-            Add("远程控制软件", CloneCheckStatus.Warning, $"{string.Join("、", remote)} 正在运行。Child Session 会成为新的活动桌面，远程控制画面可能被切换到分身");
-        return new(items, !elevated, elevated && !home && !rdpEnabled);
+            Add("远程控制软件", CloneCheckStatus.Warning, $"{string.Join("、", remote)} 正在运行。请先退出，避免远端接入分身", CloneCheckKind.RemoteControl);
+        return new(items, !elevated, elevated && !home && !rdpEnabled && !policyManaged);
     }
 
     private static (string Name, bool Home) WindowsEdition()
@@ -99,23 +112,30 @@ public sealed class WindowsCloneSystem(string hostExecutable, Func<CloneWorkerSt
 
     public ChildSessionProbe ProbeChildSession() => ChildSessionApi.Probe();
     public bool ChildSessionsEnabled => ChildSessionApi.IsEnabled();
+    public IDisposable? TryAcquireLifecycle() => CloneLifecycleLock.TryAcquire();
 
     /// <summary>先写入本次登录标记再启用：误判只会多要求一次重新登录，反之会对启用前的登录发起连接。</summary>
     public void EnableChildSessions()
     {
-        CloneStateFiles.WriteAtomically(SetupMarkerPath, ChildSessionApi.CurrentLogonId());
+        var marker = Path.Combine(CloneStateFiles.Directory, SetupMarker);
+        CloneStateFiles.WriteAtomically(marker, ChildSessionApi.CurrentLogonId());
         try { ChildSessionApi.Enable(); }
         catch
         {
-            File.Delete(SetupMarkerPath);
+            File.Delete(marker);
             throw;
         }
     }
 
     private static bool WasEnabledDuringCurrentLogon()
     {
-        try { return File.ReadAllText(SetupMarkerPath).Trim() == ChildSessionApi.CurrentLogonId(); }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
+        var current = ChildSessionApi.CurrentLogonId();
+        foreach (var marker in CloneStateFiles.Candidates(SetupMarker))
+        {
+            try { if (File.ReadAllText(marker).Trim() == current) return true; }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        }
+        return false;
     }
 
     public int RdpPort
@@ -127,26 +147,27 @@ public sealed class WindowsCloneSystem(string hostExecutable, Func<CloneWorkerSt
         }
     }
 
-    private static bool IsRemoteDesktopEnabled()
+    /// <summary>组策略的 fDenyTSConnections 优先于本地设置。</summary>
+    private static (bool Enabled, bool PolicyManaged) RemoteDesktopState()
     {
+        using (var policy = Registry.LocalMachine.OpenSubKey(TerminalServerPolicyKey))
+            if (policy?.GetValue("fDenyTSConnections") is int denied) return (denied == 0, true);
         using var key = Registry.LocalMachine.OpenSubKey(TerminalServerKey);
-        return key?.GetValue("fDenyTSConnections") is 0;
+        return (key?.GetValue("fDenyTSConnections") is 0, false);
     }
 
-    private static bool IsListening(int port)
-    {
-        try
-        {
-            using var client = new TcpClient();
-            return client.ConnectAsync("127.0.0.1", port).Wait(TimeSpan.FromSeconds(.5)) && client.Connected;
-        }
-        catch (AggregateException) { return false; }
-    }
+    private static bool IsListening(int port) =>
+        System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(endpoint => endpoint.Port == port);
 
-    /// <summary>通过 WMI 开启远程桌面及其防火墙例外，受组策略管理时报告失败。</summary>
+    /// <summary>
+    /// 通过 WMI 开启远程桌面。分身只经环回地址连接，Windows 防火墙不过滤环回流量，所以不添加防火墙例外，
+    /// 远程桌面端口不对网络开放。
+    /// </summary>
     public void EnableRemoteDesktop(CancellationToken cancellationToken)
     {
-        if (IsRemoteDesktopEnabled()) return;
+        var (enabled, policyManaged) = RemoteDesktopState();
+        if (enabled) return;
+        if (policyManaged) throw new CloneException("Windows 远程桌面被组策略禁用，无法开启");
         if (!IsElevated) throw new CloneException("开启 Windows 远程桌面需要管理员权限");
         cancellationToken.ThrowIfCancellationRequested();
         dynamic locator = Activator.CreateInstance(Type.GetTypeFromProgID("WbemScripting.SWbemLocator", true)!)!;
@@ -158,10 +179,10 @@ public sealed class WindowsCloneSystem(string hostExecutable, Func<CloneWorkerSt
         cancellationToken.ThrowIfCancellationRequested();
         dynamic parameters = setting!.Methods_.Item("SetAllowTSConnections").InParameters.SpawnInstance_();
         parameters.AllowTSConnections = 1;
-        parameters.ModifyFirewallException = 1;
+        parameters.ModifyFirewallException = 0;
         var result = (int)service.ExecMethod_(setting.Path_.Path, "SetAllowTSConnections", parameters).ReturnValue;
         if (result != 0) throw new CloneException($"无法开启 Windows 远程桌面（WMI 错误 {result}），该设置可能受组策略管理");
-        if (!IsRemoteDesktopEnabled()) throw new CloneException("Windows 未确认远程桌面已经开启，该设置可能受组策略管理");
+        if (!RemoteDesktopState().Enabled) throw new CloneException("Windows 未确认远程桌面已经开启，该设置可能受组策略管理");
         var started = Stopwatch.GetTimestamp();
         while (!IsListening(RdpPort))
         {
@@ -178,58 +199,65 @@ public sealed class WindowsCloneSystem(string hostExecutable, Func<CloneWorkerSt
 
     public ICloneHostProcess StartHost(CloneHostStart start)
     {
-        var information = new ProcessStartInfo(hostExecutable)
+        var information = new ProcessStartInfo(options.HostExecutable)
         {
-            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(hostExecutable)!
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(options.HostExecutable)!
         };
-        foreach (var argument in new[]
+        var arguments = new List<string>
         {
             "--pipe-name", start.PipeName, "--width", start.Width.ToString(), "--height", start.Height.ToString(),
-            "--rdp-port", start.RdpPort.ToString(), "--show", start.Show ? "true" : "false", "--crash-log", HostCrashLogPath
-        }) information.ArgumentList.Add(argument);
+            "--rdp-port", start.RdpPort.ToString(), "--show", start.Show ? "true" : "false", "--crash-log", HostCrashLogPath,
+            "--title", options.HostTitle
+        };
+        if (options.HostIcon is { Length: > 0 } icon) arguments.AddRange(["--icon", icon]);
+        foreach (var argument in arguments) information.ArgumentList.Add(argument);
+        Directory.CreateDirectory(options.LogDirectory);
         return new HostProcess(Process.Start(information) ?? throw new CloneException("无法启动 RDP 宿主"));
     }
 
     public void LaunchWorker(CloneWorkerStart start, CancellationToken cancellationToken)
     {
-        var (executable, arguments, directory) = workerCommand(start);
-        CloneTaskLauncher.Launch(executable, arguments, directory, start.SessionId, cancellationToken);
+        var (executable, arguments, directory) = options.WorkerCommand(start);
+        SessionLauncher.Launch(executable, arguments, directory, start.SessionId, cancellationToken, TaskPrefix);
     }
 
-    public string? FindGameConflict(int? childSessionId)
+    private string TaskPrefix
     {
-        var current = Process.GetCurrentProcess().SessionId;
-        string? Conflict(string name, string label, Func<int, bool> conflicts)
+        get
         {
-            var processes = Process.GetProcessesByName(name);
+            var name = new string(options.AppName.Where(char.IsAsciiLetterOrDigit).ToArray());
+            return $"{(name.Length > 0 ? name : "App")}-DesktopClone";
+        }
+    }
+
+    /// <summary>退出码在进程退出时缓存；释放后的查询返回缓存值，不再访问进程对象。</summary>
+    private sealed class HostProcess : ICloneHostProcess
+    {
+        private readonly Process process;
+        private readonly Task exited;
+        private int exitCode = -1;
+
+        public HostProcess(Process process)
+        {
+            this.process = process;
+            Id = process.Id;
+            exited = WatchAsync();
+        }
+
+        private async Task WatchAsync()
+        {
             try
             {
-                var found = processes.Where(process => conflicts(process.SessionId)).Select(process => $"PID {process.Id}/Session {process.SessionId}").ToArray();
-                return found.Length == 0 ? null : $"{label}（{string.Join("，", found)}）";
+                await process.WaitForExitAsync().ConfigureAwait(false);
+                exitCode = process.ExitCode;
             }
-            finally { foreach (var process in processes) process.Dispose(); }
-        }
-        var conflicts = new[]
-        {
-            Conflict("LimbusCompany", "《边狱公司》在主桌面运行", session => session == current),
-            Conflict("steam", "Steam 在分身以外运行", session => session != childSessionId)
-        }.OfType<string>().ToArray();
-        return conflicts.Length == 0 ? null : $"{string.Join("；", conflicts)}，请完全退出后重试";
-    }
-
-    private sealed class HostProcess(Process process) : ICloneHostProcess
-    {
-        public bool HasExited
-        {
-            get
-            {
-                try { return process.HasExited; }
-                catch (InvalidOperationException) { return true; }
-            }
+            catch (Exception exception) when (exception is InvalidOperationException or Win32Exception) { }
         }
 
-        public int ExitCode => process.ExitCode;
-        public Task WaitForExitAsync(CancellationToken cancellationToken) => process.WaitForExitAsync(cancellationToken);
+        public int Id { get; }
+        public bool HasExited => exited.IsCompleted;
+        public int ExitCode => exitCode;
+        public Task WaitForExitAsync(CancellationToken cancellationToken) => exited.WaitAsync(cancellationToken);
 
         public void Terminate()
         {
@@ -237,6 +265,11 @@ public sealed class WindowsCloneSystem(string hostExecutable, Func<CloneWorkerSt
             catch (Exception exception) when (exception is InvalidOperationException or Win32Exception) { }
         }
 
-        public void Dispose() { }
+        public void Dispose()
+        {
+            // 退出监视仍持有进程句柄时不释放，等它完成后再释放。
+            if (exited.IsCompleted) process.Dispose();
+            else _ = exited.ContinueWith(_ => process.Dispose(), TaskScheduler.Default);
+        }
     }
 }

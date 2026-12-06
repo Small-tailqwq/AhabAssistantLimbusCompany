@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 
-namespace AALC.CloneHost
+namespace DesktopClone.Host
 {
     internal enum AudioDataFlow
     {
@@ -55,8 +55,7 @@ namespace AALC.CloneHost
     }
 
     [ComImport]
-    // 取自 SDK mmdeviceapi.h。曾误写为 ...-C0A5BC2B2A17，QueryInterface 直接
-    // 返回 E_NOINTERFACE，导致端点枚举整体失败、静音功能完全不工作。
+    // 取自 SDK mmdeviceapi.h；写错时 QueryInterface 返回 E_NOINTERFACE，端点枚举整体失败。
     [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IMMDeviceCollection
@@ -128,6 +127,14 @@ namespace AALC.CloneHost
         int GetMute([MarshalAs(UnmanagedType.Bool)] out bool muted);
     }
 
+    /// <summary>
+    /// 静音或恢复本进程在所有 active 渲染端点上的音频会话（分身的远端声音由本进程播放）。
+    /// </summary>
+    /// <remarks>
+    /// 只操作 GetSimpleAudioVolume(Guid.Empty) 取到的本进程会话，不碰端点音量或其他程序。
+    /// Windows 会按应用身份持久化混音器里的会话静音，所以被本进程静音过的端点记进落盘
+    /// 标记，异常退出后下次启动据此恢复；标记只在已跟踪端点集合变化时重写。
+    /// </remarks>
     internal sealed class AudioSessionController : IDisposable
     {
         private const uint ClassContextAll = 23;
@@ -192,24 +199,23 @@ namespace AALC.CloneHost
                 : RestoreMutedEndpoints();
         }
 
-        internal bool RefreshMuted(bool muted)
-        {
-            return SetMuted(muted);
-        }
-
-        /// <summary>
-        /// 清除上一次运行崩溃遗留的静音，且只清除本程序设置过的端点。
-        /// </summary>
+        /// <summary>清除上一次运行异常退出遗留的静音。</summary>
         /// <remarks>
-        /// Windows 按应用身份持久化混音器里的静音状态，所以上次异常退出留下的
-        /// 静音会带进本次进程的会话。但无条件清空会同时抹掉用户自己在混音器里
-        /// 对分身宿主设的静音，因此以落盘标记记录"哪些端点是我们静音的"，
-        /// 启动时只恢复这些端点。没有标记就不碰任何设置。
+        /// 标记里的端点逐个恢复为未静音；此外默认端点上的本进程会话总是恢复为
+        /// 未静音（见 <see cref="ClearOwnSessionMutes"/>）。其他端点没有标记就不碰，
+        /// 以免抹掉用户在混音器里对宿主设的静音。
         /// </remarks>
         internal bool ClearStaleMutes()
         {
-            // 标记里记录的端点是上次异常退出时确定被我们静音的，优先精确清理。
-            List<string> ownedIds = ReadOwnershipMarker();
+            List<string> ownedIds = ReadOwnershipMarker(GetOwnershipMarkerPath());
+            // AAALC 内置宿主时期的标记位置。
+            string legacyPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "AALC", "desktop_clone_host_muted.marker");
+            List<string> legacyIds = ReadOwnershipMarker(legacyPath);
+            foreach (string id in legacyIds)
+            {
+                if (!ownedIds.Contains(id)) ownedIds.Add(id);
+            }
             bool clearedAll = true;
             foreach (string deviceId in ownedIds)
             {
@@ -221,25 +227,24 @@ namespace AALC.CloneHost
             if (clearedAll)
             {
                 DeleteOwnershipMarker();
+                if (legacyIds.Count != 0)
+                {
+                    try { File.Delete(legacyPath); }
+                    catch { }
+                }
             }
 
-            // 无论有没有标记，都要保证本进程自己的会话是未静音的。
-            //
-            // GetSimpleAudioVolume(Guid.Empty) 取到的始终是"本进程"的音频会话，
-            // 所以这里只会动分身宿主自己在混音器里的那一项，不碰任何别的程序。
-            // Windows 会把每应用静音持久化到注册表：早期版本静音后没恢复就退出，
-            // 会让之后每个宿主进程都继承 mute=true，表现为"分身永远没有声音，
-            // 重启也没用"。启动时应用的意图状态必然是未静音（_userMuted 默认
-            // false），所以这里无条件清一次，也是历史遗留静音的唯一出口。
             return ClearOwnSessionMutes() && clearedAll;
         }
 
+        /// <remarks>
+        /// 启动时宿主的期望状态必然是未静音，而 Windows 持久化的会话静音会让新进程
+        /// 继承 mute=true、表现为分身一直没有声音，所以默认端点无条件清一次。只处理
+        /// 默认端点：没有标记时遗留静音只会落在这里，其余端点由标记覆盖；启动阶段
+        /// 也不必为了清理而在每个端点上创建本进程会话（静音时才需要）。
+        /// </remarks>
         private bool ClearOwnSessionMutes()
         {
-            // 只处理默认端点。遗留静音（marker 机制出现之前留下的）实际只可能
-            // 落在默认端点上，其余端点由 marker 精确覆盖。遍历全部端点会在每个
-            // 设备上都创建一个本进程的音频会话，让分身宿主凭空出现在十几个设备
-            // 的音量合成器里。
             IMMDevice device = null;
             try
             {
@@ -300,16 +305,15 @@ namespace AALC.CloneHost
                 Environment.SpecialFolder.LocalApplicationData);
             return Path.Combine(
                 root,
-                "AALC",
-                "desktop_clone_host_muted.marker");
+                "DesktopClone",
+                "host-muted.marker");
         }
 
-        private static List<string> ReadOwnershipMarker()
+        private static List<string> ReadOwnershipMarker(string path)
         {
             List<string> ids = new List<string>();
             try
             {
-                string path = GetOwnershipMarkerPath();
                 if (!File.Exists(path))
                 {
                     return ids;
@@ -369,53 +373,63 @@ namespace AALC.CloneHost
 
         private bool MuteActiveEndpoints()
         {
-            for (int attempt = 0; attempt < 2; attempt++)
+            bool trackedChanged = false;
+            try
             {
-                IMMDeviceCollection devices = null;
-                try
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    EnsureEnumerator();
-                    int result = _enumerator.EnumAudioEndpoints(
-                        AudioDataFlow.Render,
-                        DeviceStateActive,
-                        out devices);
-                    ThrowIfFailed(result);
-                    uint count;
-                    result = devices.GetCount(out count);
-                    ThrowIfFailed(result);
-                    bool mutedAll = true;
-                    for (uint index = 0; index < count; index++)
+                    IMMDeviceCollection devices = null;
+                    try
                     {
-                        IMMDevice device;
-                        result = devices.Item(index, out device);
+                        EnsureEnumerator();
+                        int result = _enumerator.EnumAudioEndpoints(
+                            AudioDataFlow.Render,
+                            DeviceStateActive,
+                            out devices);
                         ThrowIfFailed(result);
-                        if (!MuteEndpoint(device))
+                        uint count;
+                        result = devices.GetCount(out count);
+                        ThrowIfFailed(result);
+                        bool mutedAll = true;
+                        for (uint index = 0; index < count; index++)
                         {
-                            mutedAll = false;
+                            IMMDevice device;
+                            result = devices.Item(index, out device);
+                            ThrowIfFailed(result);
+                            if (!MuteEndpoint(device, ref trackedChanged))
+                            {
+                                mutedAll = false;
+                            }
+                        }
+                        return mutedAll;
+                    }
+                    catch
+                    {
+                        ReleaseEnumerator();
+                        if (attempt != 0)
+                        {
+                            return false;
                         }
                     }
-                    // 先落盘再返回：崩溃窗口应尽量落在"标记已写"这一侧，
-                    // 宁可多清一次已恢复的端点，也不要漏掉真正遗留的静音。
-                    WriteOwnershipMarker();
-                    return mutedAll;
-                }
-                catch
-                {
-                    ReleaseEnumerator();
-                    if (attempt != 0)
+                    finally
                     {
-                        return false;
+                        ReleaseComObject(devices);
                     }
                 }
-                finally
+                return false;
+            }
+            finally
+            {
+                // 新端点一静音就落盘：崩溃窗口应尽量落在"标记已写"这一侧，
+                // 宁可多清一次已恢复的端点，也不要漏掉真正遗留的静音。
+                if (trackedChanged)
                 {
-                    ReleaseComObject(devices);
+                    WriteOwnershipMarker();
                 }
             }
-            return false;
         }
 
-        private bool MuteEndpoint(IMMDevice device)
+        private bool MuteEndpoint(IMMDevice device, ref bool trackedChanged)
         {
             EndpointSession session = null;
             string deviceId = null;
@@ -444,9 +458,22 @@ namespace AALC.CloneHost
                     device = null;
                 }
 
-                Guid eventContext = EventContext;
-                result = session.Volume.SetMute(true, ref eventContext);
-                ThrowIfFailed(result);
+                bool alreadyMuted = session.OriginalMuted;
+                if (!createdHere)
+                {
+                    result = session.Volume.GetMute(out alreadyMuted);
+                    ThrowIfFailed(result);
+                }
+                if (!alreadyMuted)
+                {
+                    Guid eventContext = EventContext;
+                    result = session.Volume.SetMute(true, ref eventContext);
+                    ThrowIfFailed(result);
+                }
+                if (createdHere)
+                {
+                    trackedChanged = true;
+                }
                 return true;
             }
             catch (Exception exception)
@@ -458,8 +485,7 @@ namespace AALC.CloneHost
                 {
                     session.ReleaseInterfaces();
                     // 只回滚本次新建的记录。一旦某个端点曾被成功静音，它的
-                    // 记录就是唯一的恢复依据；这里删掉会让它永久保持静音，
-                    // 正好表现为"关掉静音也不恢复声音"。
+                    // 记录就是唯一的恢复依据，删掉会让它永久保持静音。
                     if (createdHere && deviceId != null)
                     {
                         _mutedEndpoints.Remove(deviceId);
@@ -554,8 +580,8 @@ namespace AALC.CloneHost
             EndpointSession session,
             IMMDevice device)
         {
-            // 重连接口前必须先释放旧的：静音失败时轮询每 500ms 会重走这里，
-            // 直接覆盖会持续泄漏 COM 引用，最终把音频接口调用拖垮。
+            // 重连接口前必须先释放旧的：静音失败时轮询会反复重走这里，
+            // 直接覆盖会持续泄漏 COM 引用。
             session.ReleaseInterfaces();
             session.Device = device;
             object managerObject;

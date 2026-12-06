@@ -8,12 +8,29 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-namespace AALC.CloneHost
+namespace DesktopClone.Host
 {
     internal sealed class HostForm : Form
     {
+        private const string ProtocolVersion = "2";
         private const int InitialConnectionRetryCount = 3;
+        private const int LogicalInitialWidth = 1280;
+        private const int LogicalInitialHeight = 780;
+        private const int LogicalMinimumWidth = 640;
+        private const int LogicalMinimumHeight = 420;
+        private const int LogicalViewerFrame = 2;
+
+        // 主程序给宿主注销留 4 秒；这里各步上限之和控制在 2 秒内，留出进程退出与管道收尾的余量。
+        private static readonly TimeSpan ActiveXStopWait = TimeSpan.FromMilliseconds(500);
+        private static readonly TimeSpan DisconnectEventWait = TimeSpan.FromMilliseconds(1000);
+        private static readonly TimeSpan AudioRestoreWait = TimeSpan.FromMilliseconds(400);
+
+        // 静音成功后低频补一次，覆盖期间新接入的音频端点；失败时按 AudioRetryInterval 重试。
+        private static readonly TimeSpan MuteRefreshInterval = TimeSpan.FromSeconds(3);
+        private static readonly TimeSpan AudioRetryInterval = TimeSpan.FromSeconds(2);
+
         private readonly RdpHost _rdpHost;
+        private readonly Panel _viewerFrame;
         private readonly Panel _viewerPanel;
         private readonly HostToolbar _toolbar;
         private readonly AudioSessionController _audioSessionController;
@@ -25,14 +42,9 @@ namespace AALC.CloneHost
         private readonly object _uiCommandLock = new object();
         private readonly Queue<string> _pendingUiCommands =
             new Queue<string>();
-        private readonly ManualResetEventSlim _ownedSessionReady =
-            new ManualResetEventSlim(false);
-        private readonly ManualResetEventSlim _activeXDisconnectCompleted =
-            new ManualResetEventSlim(false);
         private readonly ManualResetEventSlim _rdpDisconnected =
             new ManualResetEventSlim(false);
-        private readonly ManualResetEventSlim _audioRestoreCompleted =
-            new ManualResetEventSlim(false);
+        private readonly int _uiThreadId;
         private readonly int _desktopWidth;
         private readonly int _desktopHeight;
         private readonly int _rdpPort;
@@ -42,9 +54,10 @@ namespace AALC.CloneHost
         private readonly System.Windows.Forms.Timer _statusTimer;
         private bool _ownershipFailed;
         private bool _reportedConnected;
-        private volatile bool _activeXDisconnectSucceeded;
-        private volatile bool _audioRestoreSucceeded;
         private volatile bool _logoffStarted;
+        private volatile bool _connectionStarted;
+        private int _fatalReported;
+        private bool _shown;
         private bool _loginCompleted;
         private int _connectionRetryCount;
         private int _connectionGeneration;
@@ -53,6 +66,8 @@ namespace AALC.CloneHost
         private uint? _ownedSessionId;
         private bool _userMuted;
         private bool _inputBlocked;
+        private string _lastMuteReport;
+        private string _lastInputReport;
         private bool _audioFailureReported;
         private bool _audioReady;
         private string _lastAudioFailureReport;
@@ -60,16 +75,17 @@ namespace AALC.CloneHost
         private FormWindowState _windowStateBeforeHide =
             FormWindowState.Normal;
         private bool _initialDisplaySuppressed;
-        private bool _smartSizingActive;
-        private string _lastLayoutReport;
 
         internal HostForm(
             NamedPipeClientStream pipe,
+            string title,
+            string iconPath,
             int desktopWidth,
             int desktopHeight,
             int rdpPort,
             bool showOnStart)
         {
+            _uiThreadId = Thread.CurrentThread.ManagedThreadId;
             _desktopWidth = desktopWidth;
             _desktopHeight = desktopHeight;
             _rdpPort = rdpPort;
@@ -79,15 +95,18 @@ namespace AALC.CloneHost
             _reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true);
             _writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true);
             _writer.AutoFlush = true;
-            Send("hello\trdp-host\t1");
-            Send("rdp-diagnostic\thost-bootstrap\tpipe-ready");
+            Send("hello\trdp-host\t" + ProtocolVersion);
 
-            Text = "AAALC 桌面分身";
-            Width = 1280;
-            Height = 780;
-            MinimumSize = new Size(640, 420);
-            StartPosition = FormStartPosition.CenterScreen;
+            Text = title;
+            // AutoScaleDimensions 保持为空：窗体不做自动缩放，尺寸直接按当前 DPI 换算成像素。
             AutoScaleMode = AutoScaleMode.Dpi;
+            Size = new Size(
+                LogicalToDeviceUnits(LogicalInitialWidth),
+                LogicalToDeviceUnits(LogicalInitialHeight));
+            MinimumSize = new Size(
+                LogicalToDeviceUnits(LogicalMinimumWidth),
+                LogicalToDeviceUnits(LogicalMinimumHeight));
+            StartPosition = FormStartPosition.CenterScreen;
             BackColor = HostPalette.SurfaceWindow;
             ForeColor = HostPalette.TextPrimary;
             Font = HostPalette.BodyFont;
@@ -97,18 +116,9 @@ namespace AALC.CloneHost
                 Opacity = 0;
                 ShowInTaskbar = false;
             }
-            try
-            {
-                Icon = System.Drawing.Icon.ExtractAssociatedIcon(
-                    Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            ApplyIcon(iconPath);
 
-            Send("rdp-diagnostic\thost-bootstrap\tcreating-activex");
             _rdpHost = new RdpHost();
-            Send("rdp-diagnostic\thost-bootstrap\tactivex-created");
             _rdpHost.ConnectionFailed += OnRdpConnectionFailed;
             _rdpHost.LoginCompleted += OnRdpLoginCompleted;
             _rdpHost.Disconnected += delegate { _rdpDisconnected.Set(); };
@@ -117,21 +127,27 @@ namespace AALC.CloneHost
             _viewerPanel.Dock = DockStyle.Fill;
             _viewerPanel.Controls.Add(_rdpHost);
             _viewerPanel.ClientSizeChanged += delegate { LayoutRdpHost(); };
+            // 外框的留白固定存在，阻止输入时只换颜色，不改变 RDP 控件的尺寸。
+            _viewerFrame = new Panel();
+            _viewerFrame.BackColor = HostPalette.SurfaceInset;
+            _viewerFrame.Dock = DockStyle.Fill;
+            _viewerFrame.Padding = new Padding(LogicalToDeviceUnits(LogicalViewerFrame));
+            _viewerFrame.Controls.Add(_viewerPanel);
 
             _toolbar = new HostToolbar();
             _toolbar.MuteClicked += delegate { SetUserMuted(!_userMuted); };
             _toolbar.InputClicked += delegate { SetInputBlocked(!_inputBlocked); };
 
-            Controls.Add(_viewerPanel);
+            Controls.Add(_viewerFrame);
             Controls.Add(_toolbar);
             LayoutRdpHost();
-            Send("rdp-diagnostic\thost-bootstrap\tactivex-added");
 
             _audioSessionController = new AudioSessionController();
-            // 注意：这里不要碰 WASAPI。清理遗留静音被推迟到 RDP 登录完成之后
-            // （OnRdpLoginCompleted），因为在 mstscax 建立自己的音频渲染流之前
+            // 这里不要碰 WASAPI。清理遗留静音推迟到 RDP 登录完成之后
+            // （OnRdpLoginCompleted）：在 mstscax 建立自己的音频渲染流之前
             // 就创建本进程的音频会话，可能干扰它打开输出设备。
             ApplyInputBlocked();
+            ApplyEffectiveMute();
 
             _statusTimer = new System.Windows.Forms.Timer();
             _statusTimer.Interval = 500;
@@ -140,15 +156,13 @@ namespace AALC.CloneHost
             Shown += OnShown;
             FormClosing += OnFormClosing;
 
-            // 命令线程必须最后启动。它的 finally 会走 LogoffAndExitFromWorker →
-            // RestoreAudioBeforeExit，而 _audioSessionController 直到本构造函数
-            // 后段才赋值；构造期间断线会让该路径解引用 null。写端已就绪，握手
-            // 消息先发无妨，控制端此时发来的命令由管道缓冲区暂存。
+            // 命令线程必须最后启动。它的 finally 会走 LogoffAndExitFromWorker，
+            // 其中用到的字段都在上面赋值；构造期间断线也不会解引用 null。写端已
+            // 就绪，握手消息先发无妨，控制端此时发来的命令由管道缓冲区暂存。
             Thread readerThread = new Thread(ReadCommands);
             readerThread.IsBackground = true;
-            readerThread.Name = "AAALC Clone Host Commands";
+            readerThread.Name = "DesktopClone Host Commands";
             readerThread.Start();
-            Send("rdp-diagnostic\thost-bootstrap\tform-ready");
         }
 
         // 隐藏启动时窗口仍要走一次显示流程，不能抢走主桌面的焦点。
@@ -157,12 +171,33 @@ namespace AALC.CloneHost
             get { return _initialDisplaySuppressed; }
         }
 
+        // 隐藏时无法设置焦点，窗口被激活时 WinForms 会把焦点交给第一个开关；
+        // 阻止输入期间每次激活都把焦点放回承载控件，避免一次空格切换开关。
+        protected override void OnActivated(EventArgs eventArgs)
+        {
+            base.OnActivated(eventArgs);
+            if (_inputBlocked)
+            {
+                _toolbar.TakeFocus();
+            }
+        }
+
         protected override void OnHandleCreated(EventArgs eventArgs)
         {
             base.OnHandleCreated(eventArgs);
             ApplyTitleBarTheme();
+            // 首次显示前的命令由 OnShown 统一执行。之后句柄被重建（例如切换
+            // ShowInTaskbar）期间到达的命令会进队列，在新句柄就绪后补发。
+            if (_shown)
+            {
+                BeginInvoke(new Action(FlushPendingUiCommands));
+            }
         }
 
+        /// <remarks>
+        /// 正常退出由 LogoffAndExitFromWorker 恢复音频后直接 Environment.Exit，不会走到
+        /// 这里；这里只覆盖 Windows 关机或注销时窗体被真正关闭的路径。
+        /// </remarks>
         protected override void Dispose(bool disposing)
         {
             if (disposing && _audioSessionController != null)
@@ -170,6 +205,44 @@ namespace AALC.CloneHost
                 _audioSessionController.Dispose();
             }
             base.Dispose(disposing);
+        }
+
+        /// <summary>
+        /// 未处理异常的出口：上报错误后走注销退出。UI 线程上调用时转到后台线程执行，
+        /// 其他线程上调用时阻塞到进程退出，避免 CLR 先结束进程。
+        /// </summary>
+        internal void ExitAfterUnhandledException(Exception exception)
+        {
+            if (Interlocked.Exchange(ref _fatalReported, 1) != 0)
+            {
+                return;
+            }
+            SendError("RDP 宿主发生未处理的异常", exception);
+            if (Thread.CurrentThread.ManagedThreadId != _uiThreadId)
+            {
+                LogoffAndExitFromWorker();
+                return;
+            }
+            Thread logoffThread = new Thread(LogoffAndExitFromWorker);
+            logoffThread.IsBackground = true;
+            logoffThread.Name = "DesktopClone Host Fatal Logoff";
+            logoffThread.Start();
+        }
+
+        private void ApplyIcon(string iconPath)
+        {
+            if (string.IsNullOrEmpty(iconPath) || !File.Exists(iconPath))
+            {
+                return;
+            }
+            try
+            {
+                Icon = new Icon(iconPath);
+            }
+            catch (Exception)
+            {
+                // 图标只影响外观，文件无效时保留默认图标。
+            }
         }
 
         private void LayoutRdpHost()
@@ -194,8 +267,8 @@ namespace AALC.CloneHost
             // 永远不把控件放大到超过会话分辨率。控件比远端画面大时，多出来的
             // 部分由 OCX 自己绘制成浅灰/白底，而 AxHost.BackColor 到不了被宿主
             // 的控件，我们无法改它。控件恰好等于（或小于）会话尺寸时 OCX 内部
-            // 没有富余区域，所有留白都落在黑色的 _viewerPanel 上。
-            // SmartSizing 仍然保留：窗口比 1080p 小时负责等比缩小填满控件。
+            // 没有富余区域，所有留白都落在深色的 _viewerPanel 上。
+            // SmartSizing 负责在窗口比会话小时等比缩小填满控件。
             scale = Math.Min(scale, 1.0);
             int width = Math.Max(
                 1,
@@ -212,17 +285,6 @@ namespace AALC.CloneHost
                 (availableHeight - height) / 2,
                 width,
                 height);
-
-            // 按内容去重上报，用来确认留白究竟落在控件外（黑）还是控件内（灰）。
-            string layout = "panel=" + availableWidth + "x" + availableHeight
-                + " control=" + width + "x" + height
-                + " session=" + _desktopWidth + "x" + _desktopHeight
-                + " smart=" + (_smartSizingActive ? "on" : "off");
-            if (layout != _lastLayoutReport)
-            {
-                _lastLayoutReport = layout;
-                Send("rdp-diagnostic\tlayout\t" + layout);
-            }
         }
 
         private void ApplyTitleBarTheme()
@@ -269,40 +331,44 @@ namespace AALC.CloneHost
         private void SetUserMuted(bool muted)
         {
             _userMuted = muted;
-            _toolbar.Muted = muted;
+            // 清空上次上报，保证这次命令一定有回显。
+            _lastMuteReport = null;
             ApplyEffectiveMute();
-            SendToolState("mute", muted);
         }
 
-        private void ApplyEffectiveMute(bool refreshEndpoint = false)
+        /// <summary>按“用户静音或窗口隐藏”应用静音，并上报实际生效的结果。</summary>
+        private void ApplyEffectiveMute()
         {
+            bool desired = _userMuted || !_showRequested;
             if (!_audioReady)
             {
+                // 登录完成前还没有远端音频流，无声可出；登录完成后按同一期望值真正应用。
+                UpdateEffectiveMute(desired);
                 return;
             }
-            bool muted = _userMuted || !_showRequested;
-            bool applied = refreshEndpoint
-                ? _audioSessionController.RefreshMuted(muted)
-                : _audioSessionController.SetMuted(muted);
-            if (applied)
+            if (_audioSessionController.SetMuted(desired))
             {
                 _audioFailureReported = false;
                 _lastAudioFailureReport = null;
-                _nextAudioRetryUtc = muted
-                    ? DateTime.UtcNow.AddSeconds(1)
+                _nextAudioRetryUtc = desired
+                    ? DateTime.UtcNow + MuteRefreshInterval
                     : DateTime.MinValue;
+                UpdateEffectiveMute(desired);
                 return;
             }
 
-            _nextAudioRetryUtc = DateTime.UtcNow.AddSeconds(2);
+            _nextAudioRetryUtc = DateTime.UtcNow + AudioRetryInterval;
             _audioFailureReported = true;
+            // 静音失败时不能声称已静音；取消静音失败时仍有端点保持静音。
+            UpdateEffectiveMute(
+                !desired && _audioSessionController.TrackedEndpointCount > 0);
             string detail = _audioSessionController.LastError;
             string report = "failed"
-                + " want=" + (muted ? "mute" : "unmute")
+                + " want=" + (desired ? "mute" : "unmute")
                 + " tracked=" + _audioSessionController.TrackedEndpointCount
                 + " detail=" + (string.IsNullOrEmpty(detail) ? "none" : detail);
-            // 按内容去重而不是只报一次：失败的静音和失败的取消静音是两种
-            // 故障，只报首次会把后者完全隐藏（正是这次无法定位的原因）。
+            // 按内容去重而不是只报一次：静音失败和取消静音失败是两种故障，
+            // 只报首次会把后者隐藏。
             if (report != _lastAudioFailureReport)
             {
                 _lastAudioFailureReport = report;
@@ -310,30 +376,48 @@ namespace AALC.CloneHost
             }
         }
 
+        private void UpdateEffectiveMute(bool effective)
+        {
+            _toolbar.Muted = effective;
+            ReportToolState("mute", _userMuted, effective, ref _lastMuteReport);
+        }
+
         private void SetInputBlocked(bool blocked)
         {
             _inputBlocked = blocked;
-            _toolbar.InputBlocked = blocked;
+            _lastInputReport = null;
             ApplyInputBlocked();
-            SendToolState("input", blocked);
         }
 
         private void ApplyInputBlocked()
         {
             if (_inputBlocked)
             {
+                // 先移走焦点再禁用 RDP 控件，否则焦点会落在被禁用的窗口上。
                 _toolbar.TakeFocus();
             }
-            _rdpHost.SetInputBlocked(_inputBlocked);
+            bool effective = _rdpHost.SetInputBlocked(_inputBlocked);
+            _toolbar.InputBlocked = effective;
+            _viewerFrame.BackColor = effective
+                ? HostPalette.DangerBorder
+                : HostPalette.SurfaceInset;
+            ReportToolState("input", _inputBlocked, effective, ref _lastInputReport);
         }
 
-        private void SendToolState(string toolId, bool enabled)
+        /// <summary>上报 tool-state；与上次上报相同则不重复发送。</summary>
+        private void ReportToolState(
+            string toolId,
+            bool requested,
+            bool effective,
+            ref string lastReport)
         {
-            Send(
-                "tool-state\t"
-                + toolId
-                + "\t"
-                + (enabled ? "1" : "0"));
+            string report = (requested ? "1" : "0") + "\t" + (effective ? "1" : "0");
+            if (report == lastReport)
+            {
+                return;
+            }
+            lastReport = report;
+            Send("tool-state\t" + toolId + "\t" + report);
         }
 
         private void RestoreInitialDisplaySettings()
@@ -381,9 +465,9 @@ namespace AALC.CloneHost
 
         private void OnShown(object sender, EventArgs eventArgs)
         {
+            _shown = true;
             try
             {
-                Send("rdp-diagnostic\thost-lifecycle\tshown");
                 FlushPendingUiCommands();
                 if (!_showRequested && Visible)
                 {
@@ -396,7 +480,7 @@ namespace AALC.CloneHost
                     && existingSessionId != NativeMethods.NoChildSessionId)
                 {
                     throw new InvalidOperationException(
-                        "检测到已有 Child Session，AALC 拒绝接管。");
+                        "检测到已有 Child Session，拒绝接管。");
                 }
                 if (!childSessionRead
                     && Marshal.GetLastWin32Error() != NativeMethods.ErrorNotFound)
@@ -416,7 +500,9 @@ namespace AALC.CloneHost
                     throw new InvalidOperationException(
                         "Windows Child Session 尚未启用。");
                 }
-                Send("rdp-diagnostic\tchild-sessions-enabled\t1");
+                // 从这里起出现的 Child Session 都由本进程的连接产生（启动前已确认为空），
+                // 注销时据此认领尚未确认所有权的会话。
+                _connectionStarted = true;
                 StartRdpConnection();
                 _statusTimer.Start();
             }
@@ -439,34 +525,18 @@ namespace AALC.CloneHost
                         || !_showRequested)
                     && DateTime.UtcNow >= _nextAudioRetryUtc)
                 {
-                    ApplyEffectiveMute(true);
+                    ApplyEffectiveMute();
                 }
-                int connected = _rdpHost.ConnectedState;
                 if (_retryAtUtc.HasValue)
                 {
-                    if (DateTime.UtcNow < _retryAtUtc.Value)
-                    {
-                        return;
-                    }
-                    if (connected != 0)
-                    {
-                        _rdpHost.DisconnectSession();
-                        _retryAtUtc = DateTime.UtcNow.AddMilliseconds(250);
-                        return;
-                    }
-                    _retryAtUtc = null;
-                    StartRdpConnection();
+                    PollConnectionRetry();
                     return;
                 }
 
+                int connected = _rdpHost.ConnectedState;
                 if (connected == 1 && _loginCompleted && !HasReportedConnected())
                 {
-                    if (!TryConfirmAndReportOwnedChildSession())
-                    {
-                        Send(
-                            "rdp-diagnostic\tpoll-session-id\tunavailable-"
-                            + Marshal.GetLastWin32Error());
-                    }
+                    TryConfirmAndReportOwnedChildSession();
                 }
                 else if (connected == 0 && HasReportedConnected())
                 {
@@ -479,7 +549,37 @@ namespace AALC.CloneHost
             }
             catch (Exception exception)
             {
+                // 致命错误只报一次：主程序收到后会发 logoff。
+                _statusTimer.Stop();
                 SendError("读取 RDP Child Session 状态失败", exception);
+            }
+        }
+
+        private void PollConnectionRetry()
+        {
+            if (DateTime.UtcNow < _retryAtUtc.Value)
+            {
+                return;
+            }
+            try
+            {
+                if (_rdpHost.ConnectedState != 0)
+                {
+                    _rdpHost.DisconnectSession();
+                    _retryAtUtc = DateTime.UtcNow.AddMilliseconds(250);
+                    return;
+                }
+                _retryAtUtc = null;
+                StartRdpConnection();
+            }
+            catch (Exception exception)
+            {
+                _retryAtUtc = null;
+                _statusTimer.Stop();
+                Send(
+                    "rdp-failed\tretry\t0\t0\t"
+                    + Encode("重试 RDP 连接失败："
+                        + exception.GetBaseException().Message));
             }
         }
 
@@ -502,7 +602,7 @@ namespace AALC.CloneHost
             Thread discoveryThread = new Thread(new ThreadStart(
                 delegate { DiscoverCandidateChildSession(generation); }));
             discoveryThread.IsBackground = true;
-            discoveryThread.Name = "AAALC Child Session Discovery";
+            discoveryThread.Name = "DesktopClone Child Session Discovery";
             discoveryThread.Start();
             _rdpHost.ConnectToChildSession(
                 _desktopWidth,
@@ -518,13 +618,7 @@ namespace AALC.CloneHost
         {
             _loginCompleted = true;
             _retryAtUtc = null;
-            _smartSizingActive = _rdpHost.ApplySmartSizing();
-            Send(
-                "rdp-diagnostic\tsmart-sizing\t"
-                + (_smartSizingActive ? "on" : "off"));
-            Send(
-                "rdp-diagnostic\taudio-redirection\tmode="
-                + _rdpHost.GetAudioRedirectionMode());
+            _rdpHost.ApplySmartSizing();
             // 音频通道此时已建立，客户端渲染流也已就绪，这时清理上次遗留的
             // 静音才不会和 mstscax 抢音频设备的初始化。
             _audioSessionController.ClearStaleMutes();
@@ -544,7 +638,7 @@ namespace AALC.CloneHost
                 Thread confirmationThread = new Thread(new ThreadStart(
                     delegate { ConfirmOwnedChildSession(generation); }));
                 confirmationThread.IsBackground = true;
-                confirmationThread.Name = "AAALC Child Session Confirmation";
+                confirmationThread.Name = "DesktopClone Child Session Confirmation";
                 confirmationThread.Start();
             }
             Send("rdp-login-complete");
@@ -670,7 +764,6 @@ namespace AALC.CloneHost
                     {
                         _candidateSessionId = sessionId;
                         _ownedSessionId = sessionId;
-                        _ownedSessionReady.Set();
                         if (!_logoffStarted)
                         {
                             _reportedConnected = true;
@@ -778,7 +871,7 @@ namespace AALC.CloneHost
                     {
                         continue;
                     }
-                    if (command == "logoff" || command == "shutdown")
+                    if (command == "logoff")
                     {
                         LogoffAndExitFromWorker();
                         return;
@@ -874,6 +967,10 @@ namespace AALC.CloneHost
             }
         }
 
+        /// <summary>
+        /// 停止 ActiveX → 注销本进程的 Child Session → 恢复音频 → 退出。
+        /// 只在 ActiveX 确认停止且会话已注销（或从未建立）时上报 logged-off。
+        /// </summary>
         private void LogoffAndExitFromWorker()
         {
             lock (_logoffLock)
@@ -885,131 +982,22 @@ namespace AALC.CloneHost
                 _logoffStarted = true;
             }
             Interlocked.Increment(ref _connectionGeneration);
-            _ownedSessionReady.Wait(TimeSpan.FromSeconds(2));
-            if (!IsHandleCreated)
-            {
-                _activeXDisconnectSucceeded = true;
-                _activeXDisconnectCompleted.Set();
-                _rdpDisconnected.Set();
-            }
-            try
-            {
-                if (IsHandleCreated)
-                {
-                    BeginInvoke(new Action(delegate
-                    {
-                        try
-                        {
-                            _retryAtUtc = null;
-                            _statusTimer.Stop();
-                            bool alreadyDisconnected = _rdpHost.ConnectedState == 0;
-                            _rdpDisconnected.Reset();
-                            _activeXDisconnectSucceeded =
-                                _rdpHost.DisconnectSession();
-                            if (_activeXDisconnectSucceeded && alreadyDisconnected)
-                            {
-                                _rdpDisconnected.Set();
-                            }
-                        }
-                        catch (Exception exception)
-                        {
-                            SendError("停止 RDP ActiveX 失败", exception);
-                        }
-                        finally
-                        {
-                            _activeXDisconnectCompleted.Set();
-                        }
-                    }));
-                }
-            }
-            catch (InvalidOperationException)
-            {
-            }
-            bool activeXDisconnected = _activeXDisconnectCompleted.Wait(
-                TimeSpan.FromSeconds(2))
-                && _activeXDisconnectSucceeded
-                && _rdpDisconnected.Wait(TimeSpan.FromSeconds(1));
 
-            if (activeXDisconnected)
-            {
-                // 断开后仍可能有已缓冲的远端音频，等渲染流停止再恢复音量。
-                Thread.Sleep(1500);
-                if (!RestoreAudioBeforeExit())
-                {
-                    Send("rdp-diagnostic\taudio-restore\tfailed");
-                }
-            }
-
-            uint? ownedSessionId;
-            lock (_sessionLock)
-            {
-                ownedSessionId = _ownedSessionId;
-            }
-
-            bool loggedOff = activeXDisconnected;
-            if (!activeXDisconnected)
+            bool activeXStopped = StopActiveX();
+            if (!activeXStopped)
             {
                 Send("error\t" + Encode(
                     "RDP ActiveX 未确认已停止，拒绝报告 Child Session 注销完成。"));
             }
-            uint currentSessionId;
-            bool childSessionRead = NativeMethods.WTSGetChildSessionId(
-                out currentSessionId);
-            int childSessionReadError = childSessionRead
-                ? 0
-                : Marshal.GetLastWin32Error();
-            if (ownedSessionId.HasValue)
+            bool sessionReleased = LogoffOwnedChildSession();
+            // 远端会话注销后音频源随之停止；即使 ActiveX 未确认停止也要恢复，
+            // 否则 Windows 持久化的会话静音会带进下一次运行。
+            if (!RestoreAudioBeforeExit())
             {
-                if (childSessionRead
-                    && currentSessionId == ownedSessionId.Value)
-                {
-                    if (!NativeMethods.WTSLogoffSession(
-                        IntPtr.Zero,
-                        ownedSessionId.Value,
-                        false))
-                    {
-                        int error = Marshal.GetLastWin32Error();
-                        Send("error\t" + Encode(
-                            "注销 Child Session 失败（Win32 错误 "
-                            + error
-                            + "）"));
-                        loggedOff = false;
-                    }
-                }
-                else if (childSessionRead
-                    && currentSessionId != NativeMethods.NoChildSessionId)
-                {
-                    Send("error\t" + Encode(
-                        "当前 Child Session 已不属于 AALC，拒绝注销。"));
-                    loggedOff = false;
-                }
-                else if (!childSessionRead
-                    && childSessionReadError != NativeMethods.ErrorNotFound)
-                {
-                    Send("error\t" + Encode(
-                        "读取 Child Session 失败（Win32 错误 "
-                        + childSessionReadError
-                        + "）"));
-                    loggedOff = false;
-                }
-            }
-            else if (childSessionRead
-                && currentSessionId != NativeMethods.NoChildSessionId)
-            {
-                Send("error\t" + Encode(
-                    "RDP 宿主尚未确认 Child Session 所有权，拒绝注销。"));
-                loggedOff = false;
-            }
-            else if (!childSessionRead
-                && childSessionReadError != NativeMethods.ErrorNotFound)
-            {
-                Send("error\t" + Encode(
-                    "读取 Child Session 失败（Win32 错误 "
-                    + childSessionReadError
-                    + "）"));
-                loggedOff = false;
+                Send("rdp-diagnostic\taudio-restore\tfailed");
             }
 
+            bool loggedOff = activeXStopped && sessionReleased;
             if (loggedOff)
             {
                 Send("logged-off");
@@ -1017,10 +1005,96 @@ namespace AALC.CloneHost
             Environment.Exit(loggedOff ? 0 : 2);
         }
 
+        private bool StopActiveX()
+        {
+            if (!IsHandleCreated)
+            {
+                // 窗体句柄从未创建，ActiveX 也就从未连接。
+                return true;
+            }
+            bool disconnectAccepted = false;
+            bool completed = InvokeOnUiThread(
+                delegate
+                {
+                    _retryAtUtc = null;
+                    _statusTimer.Stop();
+                    bool alreadyDisconnected = _rdpHost.ConnectedState == 0;
+                    _rdpDisconnected.Reset();
+                    disconnectAccepted = _rdpHost.DisconnectSession();
+                    if (disconnectAccepted && alreadyDisconnected)
+                    {
+                        _rdpDisconnected.Set();
+                    }
+                },
+                ActiveXStopWait,
+                "停止 RDP ActiveX 失败");
+            return completed
+                && disconnectAccepted
+                && _rdpDisconnected.Wait(DisconnectEventWait);
+        }
+
+        /// <summary>注销本进程连接产生的 Child Session；没有会话时视为已释放。</summary>
+        private bool LogoffOwnedChildSession()
+        {
+            uint currentSessionId;
+            if (!NativeMethods.WTSGetChildSessionId(out currentSessionId))
+            {
+                int readError = Marshal.GetLastWin32Error();
+                if (readError == NativeMethods.ErrorNotFound)
+                {
+                    return true;
+                }
+                Send("error\t" + Encode(
+                    "读取 Child Session 失败（Win32 错误 " + readError + "）"));
+                return false;
+            }
+            if (currentSessionId == NativeMethods.NoChildSessionId)
+            {
+                return true;
+            }
+
+            uint? ownedSessionId;
+            uint? candidateSessionId;
+            lock (_sessionLock)
+            {
+                ownedSessionId = _ownedSessionId;
+                candidateSessionId = _candidateSessionId;
+            }
+            bool owned;
+            if (ownedSessionId.HasValue)
+            {
+                owned = currentSessionId == ownedSessionId.Value;
+            }
+            else
+            {
+                // 登录完成前停止：所有权尚未确认，但启动前已确认没有 Child Session，
+                // 连接开始后出现、且与候选一致（或候选尚未观察到）的会话就是本进程的。
+                owned = _connectionStarted
+                    && (!candidateSessionId.HasValue
+                        || candidateSessionId.Value == currentSessionId);
+            }
+            if (!owned)
+            {
+                Send("error\t" + Encode(ownedSessionId.HasValue
+                    ? "当前 Child Session 已不属于本宿主，拒绝注销。"
+                    : "RDP 宿主无法确认 Child Session 所有权，拒绝注销。"));
+                return false;
+            }
+            if (!NativeMethods.WTSLogoffSession(
+                IntPtr.Zero,
+                currentSessionId,
+                false))
+            {
+                int error = Marshal.GetLastWin32Error();
+                Send("error\t" + Encode(
+                    "注销 Child Session 失败（Win32 错误 " + error + "）"));
+                return false;
+            }
+            return true;
+        }
+
         private bool RestoreAudioBeforeExit()
         {
-            _audioRestoreCompleted.Reset();
-            _audioRestoreSucceeded = false;
             if (_audioSessionController == null)
             {
                 // 构造尚未走到音频初始化，没有任何静音是本进程设置的。
@@ -1030,18 +1104,57 @@ namespace AALC.CloneHost
             {
                 return _audioSessionController.SetMuted(false);
             }
+            bool restored = false;
+            return InvokeOnUiThread(
+                    delegate { restored = _audioSessionController.SetMuted(false); },
+                    AudioRestoreWait,
+                    null)
+                && restored;
+        }
+
+        /// <summary>
+        /// 在 UI 线程执行并限时等待；已在 UI 线程时直接执行。异常时按
+        /// <paramref name="failureOperation"/> 上报 error（为 null 则不报）。
+        /// </summary>
+        private bool InvokeOnUiThread(
+            Action action,
+            TimeSpan timeout,
+            string failureOperation)
+        {
+            bool succeeded = false;
+            Action guarded = delegate
+            {
+                try
+                {
+                    action();
+                    succeeded = true;
+                }
+                catch (Exception exception)
+                {
+                    if (failureOperation != null)
+                    {
+                        SendError(failureOperation, exception);
+                    }
+                }
+            };
+            if (Thread.CurrentThread.ManagedThreadId == _uiThreadId)
+            {
+                guarded();
+                return succeeded;
+            }
+            // 超时后委托仍可能晚到执行，事件对象不能提前释放。
+            ManualResetEventSlim completed = new ManualResetEventSlim(false);
             try
             {
                 BeginInvoke(new Action(delegate
                 {
                     try
                     {
-                        _audioRestoreSucceeded =
-                            _audioSessionController.SetMuted(false);
+                        guarded();
                     }
                     finally
                     {
-                        _audioRestoreCompleted.Set();
+                        completed.Set();
                     }
                 }));
             }
@@ -1049,9 +1162,7 @@ namespace AALC.CloneHost
             {
                 return false;
             }
-            return _audioRestoreCompleted.Wait(
-                TimeSpan.FromSeconds(2))
-                && _audioRestoreSucceeded;
+            return completed.Wait(timeout) && succeeded;
         }
 
         private void ExecuteCommand(string command)
@@ -1063,8 +1174,9 @@ namespace AALC.CloneHost
             if (command == "show")
             {
                 SetDesktopVisible(true);
+                return;
             }
-            else if (command == "hide")
+            if (command == "hide")
             {
                 SetDesktopVisible(false);
                 return;

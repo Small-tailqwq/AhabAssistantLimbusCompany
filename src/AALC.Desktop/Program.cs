@@ -10,9 +10,9 @@ internal static class Program
     public static int Main(string[] args)
     {
 #if WINDOWS
-        if (args.Contains(CloneProtocol.WorkerFlag)) return CloneWorker.Run(args);
+        if (args.Contains(CloneTaskRequest.WorkerFlag)) return CloneWorker.Run(args);
 #else
-        if (args.Contains(CloneProtocol.WorkerFlag))
+        if (args.Contains(CloneTaskRequest.WorkerFlag))
         {
             Console.Error.WriteLine("桌面分身仅支持 Windows。");
             return 2;

@@ -276,7 +276,7 @@ public partial class MainViewModel
         var selected = SelectedWindow;
         await RunAsync(async token =>
         {
-            using var host = await GameHost.OpenAsync(selected, executable, message => Publish(new("", 0, "Game", "game.launch", "Progress", null, 0, message)), token);
+            using var host = await GameHost.OpenAsync(selected, new LocalGameLauncher(executable), message => Publish(new("", 0, "Game", "game.launch", "Progress", null, 0, message)), token);
             return new(RunOutcome.Completed, "游戏窗口已就绪", 0, 0);
         }, "game.launch");
         if (agentResult?.Outcome == RunOutcome.Completed) RefreshWindows();

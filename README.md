@@ -45,7 +45,8 @@ dotnet run --project src/AALC.Cli -c Release -- daily-replay scenarios/daily/dai
 AAALC.slnx                 解决方案
 global.json                SDK 版本
 Directory.Build.props      公共构建设置
-src/                       Core、Runtime、Vision、Windows、Desktop、CLI、CloneHost
+src/                       Core、Runtime、Vision、Windows、Desktop、CLI
+modules/DesktopClone/      可复用的桌面分身模块（含 RDP 宿主）
 tests/                     xUnit 与截图用例定义
 scenarios/                 离线场景和配置示例
 assets/                    图片、模型和共享资源

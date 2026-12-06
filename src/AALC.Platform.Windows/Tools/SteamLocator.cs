@@ -4,9 +4,6 @@ namespace AALC.Platform.Windows.Tools;
 
 public static class SteamLocator
 {
-    /// <summary>分身内由 Steam 自己启动游戏，以复用同一 Windows 用户的登录态。</summary>
-    public const string LaunchArguments = "-applaunch 1973530";
-
     public static string? FindExecutable()
     {
         foreach (var candidate in Candidates())
