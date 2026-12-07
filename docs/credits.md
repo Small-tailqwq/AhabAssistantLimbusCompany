@@ -14,12 +14,14 @@ This fork builds on AALC. Its 100% vibe coding identity describes development of
 
 当前 .NET 依赖以 [src/](../src/) 下各项目的 `.csproj` 为准，主要包括 Avalonia、SukiUI、CommunityToolkit.Mvvm、OpenCvSharp 与 ONNX Runtime。桌面分身使用独立的 .NET Framework 4.8 RDP 宿主。
 
+OCR 使用 [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) 的 PP-OCRv4 检测和 PP-OCRv6 small 识别模型。模型分发来源和许可证见 [OCR 模型说明](../assets/models/ocr/README.md)。
+
 ## 历史参考 / Earlier references
 
 保留原项目的来源致谢；这份列表不表示所有项目仍是当前运行依赖。
 
 - [LixAssistantLimbusCompany](https://github.com/HSLix/LixAssistantLimbusCompany)：早期自动化实现参考。
-- [PaddleOCR-json](https://github.com/hiroi-sora/PaddleOCR-json)：历史 OCR 方案；当前 .NET OCR 使用 PP-OCRv4 模型与 ONNX Runtime。
+- [PaddleOCR-json](https://github.com/hiroi-sora/PaddleOCR-json)：历史 OCR 方案。
 - [PyQt-Fluent-Widgets](https://github.com/zhiyiYo/PyQt-Fluent-Widgets)：界面组件。
 - [March7thAssistant](https://github.com/moesnow/March7thAssistant)：助手项目参考。
 - [blue_archive_auto_script](https://github.com/pur1fying/blue_archive_auto_script)：模拟器实现参考。

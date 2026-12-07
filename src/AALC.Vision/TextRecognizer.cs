@@ -7,20 +7,32 @@ namespace AALC.Vision;
 
 public sealed record TextRecognition(string Text, double Score, int[] InputShape, int[] Tokens, float[] Probabilities);
 
-/// <summary>Recognizes one horizontal text crop with the Chinese PP-OCRv4 recognition model.</summary>
+/// <summary>Recognizes one horizontal text crop with a PP-OCR recognition model.</summary>
 public sealed class TextRecognizer : IDisposable
 {
+    private static readonly float[] NormalizedBytes = Enumerable.Range(0, 256)
+        .Select(value => (value / 255f - 0.5f) / 0.5f).ToArray();
+
     private readonly InferenceSession session;
     private readonly string[] characters;
 
-    public TextRecognizer(string modelPath, string dictionaryPath)
+    public TextRecognizer(string modelPath, string? dictionaryPath = null)
     {
         session = new InferenceSession(modelPath);
-        var dictionary = session.ModelMetadata.CustomMetadataMap.TryGetValue("character", out var embedded)
-            ? embedded.Split('\n').Select(s => s.TrimEnd('\r')).ToArray()
-            : File.ReadAllLines(dictionaryPath, Encoding.UTF8);
-        if (dictionary.Length > 0 && dictionary[^1] == "") dictionary = dictionary[..^1];
-        characters = ["blank", .. dictionary, " "];
+        try
+        {
+            var dictionary = session.ModelMetadata.CustomMetadataMap.TryGetValue("character", out var embedded)
+                ? embedded.Split('\n').Select(s => s.TrimEnd('\r')).ToArray()
+                : File.ReadAllLines(dictionaryPath ?? throw new ArgumentException("OCR 模型没有内嵌字符表，请指定字典", nameof(dictionaryPath)),
+                    Encoding.UTF8);
+            if (dictionary.Length > 0 && dictionary[^1] == "") dictionary = dictionary[..^1];
+            characters = ["blank", .. dictionary, " "];
+        }
+        catch
+        {
+            session.Dispose();
+            throw;
+        }
     }
 
     public TextRecognition Recognize(Mat bgrCrop)
@@ -53,13 +65,26 @@ public sealed class TextRecognizer : IDisposable
         var resizedWidth = Math.Min(width, (int)Math.Ceiling(height * ratio));
         using var resized = new Mat();
         Cv2.Resize(bgr, resized, new Size(resizedWidth, height));
-        var tensor = new DenseTensor<float>(new[] { 1, 3, height, width });
+        var shape = new[] { 1, 3, height, width };
+        var tensor = new DenseTensor<float>(shape);
+        var values = tensor.Buffer.Span;
+        var planeSize = height * width;
+        // Resize writes a new contiguous Mat. Write channel planes directly and leave right padding at zero.
+        var pixels = resized.AsSpan<Vec3b>();
         for (var y = 0; y < height; y++)
+        {
+            var row = pixels.Slice(y * resizedWidth, resizedWidth);
+            var blue = values.Slice(y * width, resizedWidth);
+            var green = values.Slice(planeSize + y * width, resizedWidth);
+            var red = values.Slice(2 * planeSize + y * width, resizedWidth);
             for (var x = 0; x < resizedWidth; x++)
             {
-                var pixel = resized.At<Vec3b>(y, x);
-                for (var c = 0; c < 3; c++) tensor[0, c, y, x] = (pixel[c] / 255f - 0.5f) / 0.5f;
+                var pixel = row[x];
+                blue[x] = NormalizedBytes[pixel.Item0];
+                green[x] = NormalizedBytes[pixel.Item1];
+                red[x] = NormalizedBytes[pixel.Item2];
             }
+        }
         using var run = new RunOptions();
         using var cancellation = cancellationToken.Register(() => run.Terminate = true);
         IDisposableReadOnlyCollection<DisposableNamedOnnxValue> inference;
@@ -76,7 +101,7 @@ public sealed class TextRecognizer : IDisposable
         cancellationToken.ThrowIfCancellationRequested();
         var prediction = outputs.First().AsTensor<float>();
         if (prediction.Rank != 3 || prediction.Dimensions[0] != 1 || prediction.Dimensions[2] != characters.Length)
-            throw new InvalidDataException("OCR 模型输出与 PP-OCRv4 字典不匹配");
+            throw new InvalidDataException("OCR 模型输出与字符表不匹配");
         var steps = prediction.Dimensions[1];
         var logits = ((DenseTensor<float>)prediction).Buffer.Span;
         var tokens = new int[steps];
@@ -86,17 +111,25 @@ public sealed class TextRecognizer : IDisposable
         for (var t = 0; t < steps; t++)
         {
             var best = 0;
-            var offset = t * characters.Length;
-            for (var c = 1; c < characters.Length; c++)
-                if (logits[offset + c] > logits[offset + best]) best = c;
+            var scores = logits.Slice(t * characters.Length, characters.Length);
+            var bestScore = scores[0];
+            for (var c = 1; c < scores.Length; c++)
+            {
+                var score = scores[c];
+                if (score > bestScore)
+                {
+                    best = c;
+                    bestScore = score;
+                }
+            }
             tokens[t] = best;
-            probabilities[t] = logits[offset + best];
+            probabilities[t] = bestScore;
             if (best == 0 || (t > 0 && best == tokens[t - 1])) continue;
             text.Append(characters[best]);
             confidence.Add(Math.Round((double)probabilities[t], 5, MidpointRounding.ToEven));
         }
         return new(text.ToString(), confidence.Count == 0 ? 0 : Math.Round(confidence.Average(), 5, MidpointRounding.ToEven),
-            [1, 3, height, width], tokens, probabilities);
+            shape, tokens, probabilities);
     }
 
     public void Dispose() => session.Dispose();

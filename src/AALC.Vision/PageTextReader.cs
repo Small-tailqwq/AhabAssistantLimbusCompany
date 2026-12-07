@@ -9,8 +9,18 @@ namespace AALC.Vision;
 
 public sealed class PageTextReader(string modelsDirectory) : IDisposable
 {
+    private const string DetectionModelFileName = "ch_PP-OCRv4_det_infer.onnx";
     private TextDetector? detector;
     private TextRecognizer? recognizer;
+
+    public static (string Detector, string Recognizer, string Dictionary) ResolveModelPaths(string directory)
+    {
+        var current = Path.Combine(directory, "PP-OCRv6_rec_small.onnx");
+        var legacy = Path.Combine(directory, "ch_PP-OCRv4_rec_infer.onnx");
+        return (Path.Combine(directory, DetectionModelFileName),
+            !File.Exists(current) && File.Exists(legacy) ? legacy : current,
+            Path.Combine(directory, "ppocr_keys_v1.txt"));
+    }
 
     public IReadOnlyList<RecognizedText> Read(PixelFrame frame, PixelRect? region = null, int scale = 1,
         CancellationToken cancellationToken = default, TextPreprocessing preprocessing = TextPreprocessing.None)
@@ -58,18 +68,17 @@ public sealed class PageTextReader(string modelsDirectory) : IDisposable
             Cv2.Resize(bgr, limited, new Size(width, height));
             image = limited;
         }
-        recognizer ??= new TextRecognizer(Path.Combine(modelsDirectory, "ch_PP-OCRv4_rec_infer.onnx"),
-            Path.Combine(modelsDirectory, "ppocr_keys_v1.txt"));
+        var textRecognizer = GetRecognizer();
         if (crop.Height <= 30 || crop.Width / (double)crop.Height > 8)
         {
             using var padded = new Mat();
             Cv2.CopyMakeBorder(image, padded, 0, 0, 4, 4, BorderTypes.Constant, Scalar.All(0));
-            var line = recognizer.RecognizePrepared(padded, cancellationToken);
+            var line = textRecognizer.RecognizePrepared(padded, cancellationToken);
             return line.Score >= .5 && line.Text.Length > 0
                 ? [new(line.Text, line.Score, new(left, top, right - left, bottom - top))]
                 : [];
         }
-        detector ??= new TextDetector(Path.Combine(modelsDirectory, "ch_PP-OCRv4_det_infer.onnx"));
+        detector ??= new TextDetector(Path.Combine(modelsDirectory, DetectionModelFileName));
         var result = new List<RecognizedText>();
         foreach (var box in detector.Detect(image, cancellationToken))
         {
@@ -81,7 +90,7 @@ public sealed class PageTextReader(string modelsDirectory) : IDisposable
             using var text = new Mat();
             Cv2.WarpPerspective(image, text, transform, new Size(width, height), InterpolationFlags.Cubic, BorderTypes.Replicate);
             if (height / (double)width >= 1.5) Cv2.Rotate(text, text, RotateFlags.Rotate90Counterclockwise);
-            var recognition = recognizer.RecognizePrepared(text, cancellationToken);
+            var recognition = textRecognizer.RecognizePrepared(text, cancellationToken);
             if (recognition.Score < .5 || recognition.Text.Length == 0) continue;
             var x = left + (int)(box.Min(p => p.X) * (right - left) / image.Width);
             var y = top + (int)(box.Min(p => p.Y) * (bottom - top) / image.Height);
@@ -131,10 +140,15 @@ public sealed class PageTextReader(string modelsDirectory) : IDisposable
         Cv2.CopyMakeBorder(normalized, padded, 1, 1, 6, 6, BorderTypes.Constant, Scalar.All(0));
         using var bgr = new Mat();
         Cv2.CvtColor(padded, bgr, ColorConversionCodes.GRAY2BGR);
-        recognizer ??= new TextRecognizer(Path.Combine(modelsDirectory, "ch_PP-OCRv4_rec_infer.onnx"),
-            Path.Combine(modelsDirectory, "ppocr_keys_v1.txt"));
-        var recognition = recognizer.RecognizePrepared(bgr, ct);
+        var recognition = GetRecognizer().RecognizePrepared(bgr, ct);
         return recognition.Text.Length > 0 ? [new(recognition.Text, recognition.Score, area)] : [];
+    }
+
+    private TextRecognizer GetRecognizer()
+    {
+        if (recognizer is not null) return recognizer;
+        var paths = ResolveModelPaths(modelsDirectory);
+        return recognizer = new TextRecognizer(paths.Recognizer, paths.Dictionary);
     }
 
     public void Dispose()
