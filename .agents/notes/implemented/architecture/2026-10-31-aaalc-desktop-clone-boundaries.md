@@ -8,7 +8,7 @@ Child Session 需要独立的 RDP ActiveX 宿主，窗口外观需要与 AAALC �
 
 ## 决策
 
-宿主放在 [`src/AALC.CloneHost`](../../../../src/AALC.CloneHost/AALC.CloneHost.csproj)，目标框架 net48，由 `AALC.Desktop` 引用构建产物并复制到 `clone-host/`。宿主通过 `tool-set` 命令同步工具栏的声音与输入状态。
+宿主放在可复用模块的 [`modules/DesktopClone/src/DesktopClone.Host`](../../../../modules/DesktopClone/src/DesktopClone.Host/DesktopClone.Host.csproj)，目标框架 net48，由 `AALC.Desktop` 引用构建产物并以 `DesktopClone.Host.exe` 复制到 `clone-host/`，标题与图标由 AAALC 传入。宿主通过 `tool-set` 命令同步工具栏的声音与输入状态。
 
 分身内进程是 `AAALC.exe --clone-worker`，在初始化 Avalonia 前分流，无窗口，用受限令牌运行。主程序是配置的唯一写入者：任务配置经文件交付，队伍轮换由主程序写回。
 
